@@ -357,6 +357,15 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
+# Builds of a branch on request (build.yml): optimized as a release is, but
+# without LTO's whole-program pass and with code generation spread over the
+# runner's cores, the two slowest parts of a release build. A little larger
+# and slower than a release; releases keep the profile above.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+
 # Full debuginfo tripled link time and test-build time; CARGO_PROFILE_DEV_DEBUG=true restores it.
 [profile.dev]
 debug = "line-tables-only"
