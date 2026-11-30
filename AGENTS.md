@@ -4,6 +4,24 @@ ZapFast is a small native WhatsApp client: Rust, egui, and the
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) library for the
 protocol. These notes are for coding agents and new contributors.
 
+## This fork
+
+This repository is `g4mless/zapfast`, a fork of `crmne/zapfast` that builds,
+tests and ships ZapFast for **Windows only**. Where the rest of this guide
+speaks of Linux and macOS, it describes the upstream code this fork inherits,
+not a platform it supports.
+
+- CI (`ci.yml`), packaging (`packaging.yml`) and releases (`release.yml`) run
+  on Windows only. macOS and Linux packaging, the Nix flake and the Docker
+  check environment are gone.
+- The Linux and macOS code stays in the source behind its `cfg` blocks, so
+  merges from `crmne/zapfast` stay simple. Nothing builds it here. Do not
+  spend effort keeping it compiling, and do not delete it in passing: a
+  deletion conflicts with every upstream change near it.
+- Fixes that are not Windows-specific go upstream on a branch made from
+  `crmne/zapfast`'s `main`, never from this fork's `main`, so they carry no
+  fork-only changes.
+
 ## Product boundaries
 
 - Keep it a small native client. No browser engine, no telemetry, no
@@ -37,9 +55,8 @@ protocol. These notes are for coding agents and new contributors.
 - The protocol comes from whatsapp-rust. Do not reimplement pieces of it
   here, and do not advertise a capability merely because a protobuf field
   for it exists.
-- Nothing ships for one platform only. A feature or theme works on Linux,
-  Windows and macOS, through each platform's own mechanism where they differ
-  and a sensible fallback where one lacks it.
+- This fork ships for Windows only (see "This fork"). A feature works on
+  Windows; it need not reach Linux or macOS.
 - Fewer settings. Prefer a good default to a new setting, and never add a
   setting per preference; a change that needs a new setting needs the
   maintainer's approval first.
@@ -704,8 +721,8 @@ protocol. These notes are for coding agents and new contributors.
   gesture, glide included, with the pane it began over (`ScrollRoute`, #274),
   asking `Scrolling::gliding`; the image preview pans with a touchpad and
   zooms with a wheel by `Scrolling::from_trackpad`.
-- Platform-specific code belongs behind `cfg` blocks; a change for one
-  platform must keep the other two compiling.
+- Platform-specific code belongs behind `cfg` blocks. In this fork only the
+  Windows build has to compile; leave the Linux and macOS blocks as they are.
 
 egui pitfalls this code has already hit:
 
@@ -780,8 +797,7 @@ released, which goes out as soon as it is fixed.
 
 A release is not finished when the tag is pushed. Do these in order:
 
-1. From a clean, up-to-date `main`, bump `version` in `Cargo.toml`, add the
-   release to the `<releases>` list in the Flatpak metainfo, and update
+1. From a clean, up-to-date `main`, bump `version` in `Cargo.toml` and update
    `Cargo.lock` with a build. Write the release notes, in the style above, to
    `packaging/release-notes/vX.Y.Z.md`: the release workflow publishes that
    file as the release description, and a stable tag without it fails. Link
@@ -806,13 +822,6 @@ A release is not finished when the tag is pushed. Do these in order:
    download page offers the new version and every download link loads. Set
    `release_asset_prefix` to `zapfast` and `release_app_name` to `ZapFast`
    only once those assets exist.
-5. Update the AUR packages from the templates in `packaging/arch/`. The shared
-   packaging workflow generates versions, hashes and `.SRCINFO` after the
-   release exists, and publishes when `PUBLISH_AUR` and the required secrets
-   are configured. Otherwise use `native-packages` to build, stage,
-   review and publish the generated recipes; see `PACKAGING.md`. Validate
-   native builds with `makepkg -f`. A recipe-only `zapfast-git` change does
-   not require an application release.
 
 ## Definition of done
 
