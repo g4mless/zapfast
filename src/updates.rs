@@ -11,6 +11,13 @@ pub use fastframe_update::{
 };
 use fastframe_update::{MacConfig, ReqwestTransport, UpdateConfig};
 
+/// Whether ZapFast looks for updates at all. Off in this fork for now:
+/// `CONFIG` still names crmne/zapfast's releases and publisher key, so an
+/// update would replace this build with upstream's. While it is off nothing
+/// asks GitHub and Settings hides the update switches. Turn it on once
+/// `CONFIG` points at this fork's releases and their key.
+pub const ENABLED: bool = false;
+
 /// ZapFast's releases and the names its installations have had.
 pub const CONFIG: UpdateConfig = UpdateConfig {
     // Cask and bundle names from before the rename. This also accepts

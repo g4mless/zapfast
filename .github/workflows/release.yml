@@ -149,7 +149,6 @@ jobs:
     name: GitHub release
     needs: [build]
     runs-on: ubuntu-latest
-    environment: release-signing
     permissions:
       contents: write
     steps:
@@ -160,17 +159,10 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: ruby/setup-ruby@a0102e0972be65f351c307e2d64b9314a57c8073 # v1
-        with:
-          ruby-version: '4.0'
-      - name: Sign update manifest
-        uses: crmne/native-packages/.github/actions/sign-release@25a4214d2f203357c84b069f39de7c17c0be6253 # v0.11.0
-        with:
-          directory: dist
-          public-key: assets/update-public-key.hex
-          key-env: ZAPFAST_UPDATE_SIGNING_KEY
-        env:
-          ZAPFAST_UPDATE_SIGNING_KEY: ${{ secrets.ZAPFAST_UPDATE_SIGNING_KEY }}
+      # No signed update manifest: updates are off in this fork
+      # (src/updates.rs, ENABLED), and the key that signs upstream's is not
+      # ours. Restore the sign-release step with this fork's own key before
+      # turning updates on.
       # Publish the reviewed notes committed before the tag, never a
       # generated summary. A stable tag without them stops here; a
       # prerelease without them gets a short placeholder.

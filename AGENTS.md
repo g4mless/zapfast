@@ -18,6 +18,11 @@ not a platform it supports.
   merges from `crmne/zapfast` stay simple. Nothing builds it here. Do not
   spend effort keeping it compiling, and do not delete it in passing: a
   deletion conflicts with every upstream change near it.
+- Updates are off (`updates::ENABLED`): `updates::CONFIG` still names
+  `crmne/zapfast`'s releases and publisher key, so an update would replace
+  this build with upstream's, and the release workflow signs no update
+  manifest. Turning them on means a key of the fork's own in `assets/`,
+  `CONFIG` pointing at this repository, and the sign-release step restored.
 - Fixes that are not Windows-specific go upstream on a branch made from
   `crmne/zapfast`'s `main`, never from this fork's `main`, so they carry no
   fork-only changes.
