@@ -52,8 +52,8 @@ walks through it.
 - **Your chats, stored on your computer.** Messages are kept in an encrypted
   file, with the key in your desktop's keyring, and older messages come from
   your phone as you scroll.
-- **Voice and video calls.** Place and answer one-to-one calls, with your
-  choice of microphone, speaker and camera.
+- **Your call history.** Says who is calling, so you can answer on your phone,
+  and keeps every call in its chat and on the Calls page.
 - **It stays running.** Closing the window keeps ZapFast in the tray, and
   notifications open the chat at the message they announced.
 - **Your desktop's look.** Light, dark or the system's, your own colour

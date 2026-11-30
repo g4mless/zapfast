@@ -1,8 +1,6 @@
 //! A repeatable tour driven through the real pointer and keyboard handlers.
 
-mod calls;
 mod capture;
-mod feeds;
 pub(super) mod media;
 mod session;
 mod whats_new;
@@ -38,22 +36,18 @@ pub enum Script {
     Launch,
     /// What ZapFast 0.16 added, about 90 seconds.
     WhatsNew,
-    /// A one-to-one video call, a voice call answered, and a group's video
-    /// call, about 40 seconds.
-    Calls,
     /// What ZapFast 0.21 added, about 45 seconds.
     WhatsNew21,
 }
 
 impl Script {
     /// Names accepted by `--demo-tour-script`.
-    pub const NAMES: [&str; 4] = ["launch", "whats-new", "calls", "whats-new-21"];
+    pub const NAMES: [&str; 3] = ["launch", "whats-new", "whats-new-21"];
 
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "launch" => Some(Self::Launch),
             "whats-new" => Some(Self::WhatsNew),
-            "calls" => Some(Self::Calls),
             "whats-new-21" => Some(Self::WhatsNew21),
             _ => None,
         }
@@ -64,7 +58,6 @@ impl Script {
         match self {
             Self::Launch => DURATION,
             Self::WhatsNew => whats_new::DURATION,
-            Self::Calls => calls::DURATION,
             Self::WhatsNew21 => whats_new_21::DURATION,
         }
     }
@@ -74,7 +67,6 @@ impl Script {
         match self {
             Self::Launch => prepare(app),
             Self::WhatsNew => whats_new::prepare(app),
-            Self::Calls => calls::prepare(app),
             Self::WhatsNew21 => whats_new_21::prepare(app),
         }
     }
@@ -83,7 +75,6 @@ impl Script {
         match self {
             Self::Launch => script(),
             Self::WhatsNew => whats_new::script(),
-            Self::Calls => calls::script(),
             Self::WhatsNew21 => whats_new_21::script(),
         }
     }
@@ -92,7 +83,7 @@ impl Script {
     fn scrolls(self) -> &'static [(f32, f32, f32)] {
         match self {
             Self::Launch => &[(3.6, 4.6, 340.0)],
-            Self::WhatsNew | Self::Calls | Self::WhatsNew21 => &[],
+            Self::WhatsNew | Self::WhatsNew21 => &[],
         }
     }
 }
@@ -467,8 +458,6 @@ pub struct Tour {
     capture_at: Option<f32>,
     /// Modifier keys held for a click, with its button until released.
     holding: Option<(Option<PointerButton>, Modifiers)>,
-    /// What a video call's tiles show.
-    feeds: feeds::Feeds,
 }
 
 impl Tour {
@@ -509,7 +498,6 @@ impl Tour {
             capture,
             capture_at: None,
             holding: None,
-            feeds: feeds::Feeds::from_env(),
         }
     }
 
@@ -694,7 +682,6 @@ impl Tour {
             }
             self.next += 1;
         }
-        self.feeds.show(app, at);
         if let Some((began, from, to)) = self.motion {
             let t = ((at - began) / 0.28).clamp(0.0, 1.0);
             self.pointer = from.lerp(to, t * t * (3.0 - 2.0 * t));
@@ -2100,84 +2087,6 @@ mod tests {
             .map(|(feature, _)| *feature)
             .collect();
         assert!(missing.is_empty(), "never shown: {missing:?}");
-    }
-
-    #[test]
-    fn the_calls_tour_places_answers_and_hangs_up_through_real_input() {
-        use crate::calls::CallPhase;
-        let features = [
-            "placing",
-            "calling",
-            "ringing",
-            "video call with both pictures",
-            "muted",
-            "device pickers",
-            "entry in the chat",
-            "incoming voice call",
-            "voice call answered",
-            "everyone invited",
-            "group video call, three cameras and Tom without",
-            "call history",
-        ];
-        let mut seen = [false; 12];
-        let ada = super::super::SAMPLES[0].id;
-        let grace = super::super::SAMPLES[2].id;
-        let group = super::super::SAMPLES[1].id;
-        let filed = |app: &App, chat: &str| {
-            app.conversations[chat]
-                .messages
-                .iter()
-                .any(|row| row.id.starts_with(calls::ENTRY))
-        };
-        let app = play(Script::Calls, |app, _, _| {
-            let call = app.call.as_ref();
-            let phase = call.map(|call| call.phase);
-            let group_call = call.and_then(|call| call.group.as_ref());
-            let checks = [
-                phase == Some(CallPhase::Placing),
-                phase == Some(CallPhase::Dialing) && app.call_local_frame.is_some(),
-                phase == Some(CallPhase::Ringing),
-                phase == Some(CallPhase::Active)
-                    && group_call.is_none()
-                    && app.call_remote_frame.is_some()
-                    && app.call_local_frame.is_some(),
-                call.is_some_and(|call| call.muted),
-                app.call_devices_open,
-                app.call.is_none() && filed(app, ada),
-                phase == Some(CallPhase::Incoming) && call.is_some_and(|call| call.chat == grace),
-                phase == Some(CallPhase::Active)
-                    && call.is_some_and(|call| !call.video && call.chat == grace),
-                group_call.is_some_and(|group| {
-                    !group.participants.is_empty()
-                        && group.participants.iter().all(|person| !person.joined)
-                }),
-                group_call.is_some_and(|group| {
-                    group.participants.iter().all(|person| person.joined)
-                        && group
-                            .participants
-                            .iter()
-                            .filter(|person| person.video)
-                            .count()
-                            == 3
-                }) && app.call_member_frames.len() == 3
-                    && app.call_local_frame.is_some(),
-                app.page == Page::Calls
-                    && app
-                        .call_log
-                        .iter()
-                        .filter(|row| row.id.starts_with(calls::ENTRY))
-                        .count()
-                        == 3,
-            ];
-            for (seen, check) in seen.iter_mut().zip(checks) {
-                *seen |= check;
-            }
-        });
-        never_shown(&features, &seen);
-        assert!(app.call.is_none(), "every call hung up");
-        assert!(filed(&app, grace) && filed(&app, group));
-        assert!(!app.call_devices_open);
-        assert!(app.backend.is_offline());
     }
 
     #[test]

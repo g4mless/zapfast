@@ -16,11 +16,7 @@ pub mod backend;
 pub mod bidi;
 pub mod blocking;
 pub mod bounded_image;
-pub mod call_audio;
-pub mod call_diag;
-pub mod call_tones;
 pub mod calls;
-pub mod camera;
 #[cfg(target_os = "linux")]
 pub mod clipboard;
 #[cfg(any(test, feature = "demo"))]
@@ -63,6 +59,5 @@ pub mod ui;
 pub mod updates;
 pub mod util;
 pub mod video;
-pub mod video_rate;
 pub mod voice;
 pub mod wallpaper;

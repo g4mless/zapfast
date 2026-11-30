@@ -612,30 +612,6 @@ pub const PLUS_PINNED_CHATS: usize = 20;
 
 /// Seven days: the pin length WhatsApp offers for a message pinned in a chat.
 const PIN_SECS: i64 = 7 * 24 * 60 * 60;
-/// Says in the log whether WhatsApp lets this device start calls, and group
-/// calls in particular. WhatsApp Web shows group calling only while the server
-/// turns on `enable_web_group_calling` for the account, and a group offer from
-/// a device it is off for is refused with 427 ("group call not enabled"). Two
-/// flags, no personal data; asked like the pin limit, for want of an event.
-fn spawn_calling_gate_log(client: Arc<Client>) {
-    tokio::spawn(async move {
-        for _ in 0..30 {
-            let calling = client
-                .ab_prop_enabled(abprops::web::ENABLE_WEB_CALLING)
-                .await;
-            let group = client
-                .ab_prop_enabled(abprops::web::ENABLE_WEB_GROUP_CALLING)
-                .await;
-            if let (Some(calling), Some(group)) = (calling, group) {
-                log::info!("[CALL] web calling enabled={calling} group calling enabled={group}");
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-        log::info!("[CALL] web calling flags never arrived");
-    });
-}
-
 /// Reports how many chats this account may pin. The AB props arrive shortly
 /// after connecting and there is no event for them, so this polls briefly.
 fn spawn_pin_limit_check(
@@ -1027,9 +1003,7 @@ pub async fn run(
         archive,
         client: None,
         handle: None,
-        call: None,
         phone_only_calls: Vec::new(),
-        call_devices: crate::calls::DeviceList::default(),
         wa_sender,
         me_pn: None,
         me_lid: None,
@@ -1140,13 +1114,6 @@ pub async fn run(
     let mut tick = tokio::time::interval(link_watch::CHECK_INTERVAL);
     'commands: loop {
         let deadline = worker.sync_deadline;
-        // Cloned before the select so its branches never borrow the worker: a live call is the only
-        // thing that gives either of these a receiver.
-        let mut call_events = worker.call.as_ref().map(|runtime| runtime.events.clone());
-        let mut call_frames = worker
-            .call
-            .as_ref()
-            .and_then(|runtime| runtime.frames.clone());
         tokio::select! {
             command = inbox.recv() => {
                 match command {
@@ -1197,18 +1164,6 @@ pub async fn run(
                 }
             }
             Some(event) = wa_events.recv() => worker.runtime_events(event, &mut wa_events).await,
-            Some(event) = async {
-                match call_events.as_mut() {
-                    Some(events) => events.recv().await.ok(),
-                    None => std::future::pending().await,
-                }
-            } => worker.call_runtime(event),
-            Some(tick) = async {
-                match call_frames.as_mut() {
-                    Some(frames) => frames.recv().await.ok(),
-                    None => std::future::pending().await,
-                }
-            } => worker.call_frame(tick),
             _ = async {
                 match deadline {
                     Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
@@ -1236,12 +1191,11 @@ pub async fn run(
                 worker.pump_prefetch();
                 worker.expire_timer_acks();
                 worker.prune_waiting_receipts();
-                worker.reconcile_call().await;
+                worker.let_lapsed_rings_go();
             }
         }
     }
     worker.stop_chat_export().await;
-    worker.shutdown_call().await;
     worker.stop_bot().await;
 }
 
@@ -1736,14 +1690,9 @@ struct Worker {
     downloads: HashSet<(ChatId, String, Option<usize>)>,
     /// Serial forward in flight. The next send waits for the running one.
     forward_queue: Option<ForwardQueue<ForwardJob>>,
-    call: Option<calls::CallRuntime>,
-    /// Group calls ringing on the phone that this device does not join while group calls are off
-    /// (`calls::GROUP_CALLS_ENABLED`): kept only so each is filed in its group as it ends, as a
-    /// call that rang here and was answered elsewhere or missed is. Oldest first, a few at most.
-    phone_only_calls: Vec<crate::calls::Call>,
-    /// The devices the call screen was last handed, kept so a device that goes away can be named
-    /// by the description the user saw in the picker rather than by its node name.
-    call_devices: crate::calls::DeviceList,
+    /// Calls ringing on the phone, which this device does not answer: kept only so each is filed
+    /// in its chat as it ends. Oldest first, a few at most.
+    phone_only_calls: Vec<crate::calls::RingingCall>,
 }
 
 /// A queued forward: where it goes, the protobuf, and its disappearing timer.
@@ -2037,10 +1986,9 @@ impl Worker {
         // An upgraded archive has no reliable lock state until the library's
         // authenticated replay has completed. Keep private content off the UI
         // and out of notifications during recovery, including failed retries.
-        // A call is withheld too: its chat may be locked, and until the lock collection is loaded
-        // the interface cannot know it, so an incoming call would take the window and name a
-        // hidden caller. It is re-sent from `reveal_private_content` once the locks are known, so
-        // a call that arrived mid-recovery still rings rather than being lost.
+        // A call ringing on the phone is withheld too: its chat may be locked, and until the lock
+        // collection is loaded the interface cannot know it, so its notice would name a hidden
+        // caller.
         if !self.privacy_ready
             && matches!(
                 event,
@@ -2057,9 +2005,7 @@ impl Worker {
                     | Event::SearchHits { .. }
                     | Event::Labels(_)
                     | Event::Typing { .. }
-                    | Event::Call(_)
                     | Event::PhoneOnlyCall(_)
-                    | Event::CallDevices(_)
                     | Event::StarredList(_)
                     | Event::Pins { .. }
                     | Event::ChatShared { .. }
@@ -3250,11 +3196,7 @@ impl Worker {
         };
         let sender = self.wa_sender.clone();
         let builder = host_owned_presence(Bot::builder().with_backend(store))
-            .with_watched_ab_props([
-                abprops::web::AURA_PINNED_CHATS_BENEFIT_ACTIVE,
-                abprops::web::ENABLE_WEB_CALLING,
-                abprops::web::ENABLE_WEB_GROUP_CALLING,
-            ]);
+            .with_watched_ab_props([abprops::web::AURA_PINNED_CHATS_BENEFIT_ACTIVE]);
         let builder = match crate::proxy::for_whatsapp() {
             Some(proxy) => {
                 log::info!("connecting through the proxy {}", proxy.redacted());
@@ -3543,9 +3485,8 @@ impl Worker {
         self.publish_blocklist(None);
         self.emit(Event::Syncing(self.syncing));
         // A call that was withheld while the locks were unknown is re-sent now that they are: the
-        // chat it belongs to can finally be judged private or not, so it rings against the right
-        // lock state instead of being dropped for the whole recovery.
-        self.replay_call();
+        // chat it belongs to can finally be judged private or not.
+        self.replay_ringing_calls();
         // The picker may have been sent an empty Received shelf meanwhile.
         self.emit_stickers();
         self.emit_starred();
@@ -4166,10 +4107,9 @@ impl Worker {
     async fn handle_wa_event(&mut self, event: Arc<wa_events::Event>) {
         use wa_events::Event as E;
         match &*event {
-            // Call signaling. An `<offer>` that should ring, and the `accept`/`reject`/`terminate`
-            // that decide the call this worker already owns: the peer's answer is the only thing
-            // that moves a call out of dialing, never the fact that dialing started.
-            E::IncomingCall(call) => self.call_signaling(call).await,
+            // Call signaling: an `<offer>` that rings on the phone, and the `reject`/`terminate`
+            // that end a call ringing there. ZapFast answers none of them.
+            E::IncomingCall(call) => self.call_signaling(call),
             E::MissedCall(call) => {
                 // A call that rang here is filed as it ends, under its own chat (a group call's
                 // under its group); the notice is filed only for a call this device never rang.
@@ -4286,7 +4226,6 @@ impl Worker {
                     self.presence_refresh_pending = false;
                     self.announce_presence(self.online_wanted);
                     spawn_pin_limit_check(client.clone(), self.events.clone(), self.waker.clone());
-                    spawn_calling_gate_log(client.clone());
                     let channels = self.commands.clone();
                     let followed = client.clone();
                     self.channel_list_generation = self.channel_list_generation.wrapping_add(1);
@@ -4814,10 +4753,9 @@ impl Worker {
         self.privacy_generation = self.privacy_generation.wrapping_add(1);
         self.message_removals_in_flight.clear();
         self.send_turns.clear();
-        // End any call the old account was on before its data is cleared. A runtime left standing
-        // would keep running for an account that is gone, hold the next account's calls off, and
-        // later write its record into the archive this logout is about to clear.
-        self.shutdown_call().await;
+        // A call ringing for the old account must not file its entry into the archive this
+        // logout is about to clear.
+        self.phone_only_calls.clear();
         self.edits.clear();
         self.sticker_download_failed.clear();
         self.sticker_clicked.clear();
@@ -7453,29 +7391,6 @@ impl Worker {
                 blocked,
                 result,
             } => self.blocked_set(generation, chat, blocked, result),
-            Command::StartCall {
-                chat,
-                video,
-                generation,
-                cancel,
-            } => self.start_call(chat, video, generation, cancel).await,
-            Command::JoinCallLink {
-                token,
-                video,
-                generation,
-                cancel,
-            } => self.join_call_link(token, video, generation, cancel).await,
-            Command::AnswerCall => self.answer_call().await,
-            Command::DeclineCall => self.decline_call().await,
-            Command::HangupCall => self.hangup_call().await,
-            Command::SetCallMuted(muted) => self.set_call_muted(muted).await,
-            Command::SetCallCamera(on) => self.set_call_camera(on).await,
-            Command::SetCallMicrophone(device) => self.set_call_microphone(device),
-            Command::SetCallSpeaker(device) => self.set_call_speaker(device),
-            Command::SetCallCameraDevice(device) => self.set_call_camera_device(device).await,
-            Command::RefreshCallDevices => {
-                self.emit_call_devices().await;
-            }
             Command::LoadCallLog => self.emit_call_log(),
             Command::RefreshPoll { chat, message } => self.refresh_poll(chat, message),
             Command::PollHistoryFailed {
@@ -17527,31 +17442,34 @@ mod tests {
         assert!(chats[0].locked);
     }
 
-    /// A call that arrives while the lock state is unknown waits, then rings once it is known.
+    /// A call that arrives while the lock state is unknown waits, then is told once it is known.
     ///
-    /// Emitting it during recovery would take the window with a chat the interface cannot yet
-    /// judge private, naming a hidden caller. It is withheld instead and re-sent by
-    /// `reveal_private_content`, so the call still rings rather than being dropped for the whole
-    /// recovery.
+    /// Emitting it during recovery would name a caller in a chat the interface cannot yet judge
+    /// private. It is withheld instead and re-sent by `reveal_private_content`, so a call still
+    /// ringing on the phone is told rather than dropped for the whole recovery.
     #[test]
-    fn a_call_withheld_during_privacy_recovery_rings_once_the_locks_are_known() {
+    fn a_call_withheld_during_privacy_recovery_is_told_once_the_locks_are_known() {
         let (mut worker, events, _, _) = receipt_tests::worker();
-        const PEER: &str = "fixture@s.whatsapp.net";
+        const PEER: &str = crate::calls::test_offers::PEER;
         worker.archive.ensure_chat(PEER, "Fixture").unwrap();
-        let call = crate::calls::Call::test_snapshot(PEER);
-        let update = call.update();
-        worker.call = Some(calls::CallRuntime::new(call, None));
+        let call = crate::calls::RingingCall::new(
+            PEER.to_owned(),
+            None,
+            &crate::calls::test_offers::direct_offer(false),
+        );
+        let notice = call.notice();
+        worker.phone_only_calls.push(call);
         unconfirmed(&mut worker);
-        // The update is withheld: the chat's lock state is not known yet.
-        worker.emit(Event::Call(Box::new(update)));
+        // The notice is withheld: the chat's lock state is not known yet.
+        worker.emit(Event::PhoneOnlyCall(Box::new(notice)));
         assert!(events.try_recv().is_err(), "the call waits for the locks");
-        // Recovery completes and re-sends it, so a call that arrived mid-recovery still rings.
+        // Recovery completes and re-sends it.
         worker.preferences_recovered(0, true, true);
         assert!(worker.privacy_ready);
         assert!(
             events
                 .try_iter()
-                .any(|event| matches!(event, Event::Call(_))),
+                .any(|event| matches!(event, Event::PhoneOnlyCall(_))),
             "the withheld call is re-sent once the locks are known"
         );
     }
@@ -20707,9 +20625,7 @@ mod receipt_tests {
             archive: Archive::in_memory().expect("archive"),
             client: None,
             handle: None,
-            call: None,
             phone_only_calls: Vec::new(),
-            call_devices: crate::calls::DeviceList::default(),
             wa_sender,
             me_pn: Some(ME.to_owned()),
             me_lid: None,

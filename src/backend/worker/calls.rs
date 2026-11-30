@@ -1,835 +1,49 @@
-//! The worker's side of a 1:1 call: commands, signaling routing, and media events.
+//! The worker's side of calls: a call ringing on the phone, and the entries the Calls page lists.
 //!
-//! One call at a time. [`Worker::call`] holds the only one, and every entry point here refuses to
-//! start or accept a second while it exists — a double click, a second chat's call button, and a
-//! second inbound offer all land on the same refusal.
-//!
-//! The state the UI renders is never computed here: it comes from the backend. The window draws a
-//! call as placing the moment its button is pressed; from there `<preaccept>` says the peer's
-//! phone rings, `<accept>` moves an outgoing call out of dialing, the media plane's `RelayAllocated` is what makes a call Active and
-//! starts the timer, and a `<reject>`/`<terminate>`/relay loss ends it with the reason the peer
-//! gave. Nothing is inferred from the button that was pressed.
+//! ZapFast neither places nor answers calls. An offer that reaches this device is told to the
+//! window (who is calling, and to answer on the phone), and nothing goes back to WhatsApp, so the
+//! phone keeps ringing. As the call ends it is filed in its chat, beside the entries the phone's
+//! own call log brings.
 
 use super::*;
-use crate::calls::{self, Call, CallUpdate, VideoTick};
+use crate::calls::{self, RingingCall};
 use whatsapp_rust::types::call::IncomingCall;
-use whatsapp_rust::voip::{CallEvent, KeyframeUrgency};
-
-/// The call this worker owns: its state, and the channels the tasks around it feed.
-///
-/// Dropped the moment the call reaches a terminal phase, which is what releases the media tasks,
-/// the microphone and speaker streams and the camera thread.
-pub(super) struct CallRuntime {
-    pub(super) call: Call,
-    /// Media-plane events, and the signal that the media task finished.
-    pub(super) events: async_channel::Receiver<CallRuntimeEvent>,
-    /// Video frames for the UI.
-    pub(super) frames: Option<async_channel::Receiver<VideoTick>>,
-    /// Whether the media-plane watcher was started for this call's handle.
-    watching: bool,
-    /// The snapshot the UI was last handed, so the periodic check publishes only real changes.
-    last: CallUpdate,
-}
-
-/// What a call's background tasks report back to the worker loop.
-pub(super) enum CallRuntimeEvent {
-    /// One event off the call's media plane.
-    Media(CallEvent),
-    /// The media task is gone: relay disconnect, send failure, or hangup.
-    Ended,
-    /// A call link's join finished: the call is in, or why it is not.
-    LinkJoined(Result<whatsapp_rust::voip::CallHandle, String>),
-    /// The call service answered a group call we started: it is out, or why it is not.
-    GroupStarted(Result<whatsapp_rust::voip::CallHandle, calls::GroupRefusal>),
-}
-
-impl CallRuntime {
-    /// A runtime whose media plane is not watched yet: a call that is still ringing has no handle
-    /// to watch, and gets one the moment it is placed or answered.
-    pub(super) fn new(call: Call, frames: Option<async_channel::Receiver<VideoTick>>) -> Self {
-        let (_tx, events) = async_channel::bounded(64);
-        let last = call.update();
-        Self {
-            call,
-            events,
-            frames,
-            watching: false,
-            last,
-        }
-    }
-
-    /// A call link's runtime, whose events are its join's answer until it has a handle to watch.
-    fn joining(
-        call: Call,
-        frames: Option<async_channel::Receiver<VideoTick>>,
-        events: async_channel::Receiver<CallRuntimeEvent>,
-    ) -> Self {
-        let last = call.update();
-        Self {
-            call,
-            events,
-            frames,
-            watching: false,
-            last,
-        }
-    }
-
-    /// Starts forwarding this call's media events and its media-finished signal, once.
-    pub(super) fn watch(&mut self) {
-        if self.watching {
-            return;
-        }
-        let Some(handle) = self.call.handle() else {
-            return;
-        };
-        self.watching = true;
-        let (tx, events) = async_channel::bounded(64);
-        self.events = events;
-        // The handle's event queue has one reader, and this is it.
-        let Some(mut media) = handle.take_events() else {
-            log::warn!("[CALL] the call's events were already taken");
-            return;
-        };
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    event = media.recv() => match event {
-                        Ok(event) => {
-                            if tx.send(CallRuntimeEvent::Media(event)).await.is_err() {
-                                return;
-                            }
-                        }
-                        Err(_) => {
-                            let _ = tx.send(CallRuntimeEvent::Ended).await;
-                            return;
-                        }
-                    },
-                    _ = handle.wait_ended() => {
-                        let _ = tx.send(CallRuntimeEvent::Ended).await;
-                        return;
-                    }
-                }
-            }
-        });
-    }
-}
 
 impl Worker {
-    // -----------------------------------------------------------------------
-    // Command entry points
-    // -----------------------------------------------------------------------
-
-    /// Hands the call screen the microphones, speakers and cameras it can offer, and keeps them:
-    /// they are how a device that goes away is named by the description the user saw.
-    pub(super) async fn emit_call_devices(&mut self) -> calls::DeviceList {
-        let devices = discover_devices().await;
-        self.publish_call_devices(devices.clone());
-        devices
-    }
-
-    /// Stores and publishes a device list, so the pickers and the fallback naming share one
-    /// snapshot of the machine.
-    pub(super) fn publish_call_devices(&mut self, devices: calls::DeviceList) {
-        self.call_devices = devices.clone();
-        self.emit(Event::CallDevices(Box::new(devices)));
-    }
-
-    /// Re-sends the current call after privacy recovery, since call updates are withheld while the
-    /// lock state is unknown.
-    ///
-    /// Nothing is rediscovered: the last published list is what the picker already had, and the
-    /// runtime's own snapshot is what the surface should draw. The chat can finally be judged
-    /// private or not, so a call that arrived mid-recovery rings behind the right lock state rather
-    /// than being dropped for the whole recovery.
-    pub(super) fn replay_call(&mut self) {
-        let Some(runtime) = self.call.as_ref() else {
-            return;
-        };
-        let devices = self.call_devices.clone();
-        let update = runtime.last.clone();
-        self.publish_call_devices(devices);
-        self.emit_call(update);
-    }
-
-    /// Publishes one call state, and lets the call go once it reaches a terminal phase.
-    ///
-    /// The UI keeps rendering the snapshot it was handed; what is released here is the media, so a
-    /// finished call holds no child process and no task.
-    pub(super) fn emit_call(&mut self, update: CallUpdate) {
-        let update = self.canonical_call(update);
-        let finished = !update.phase.is_live();
-        // Remembered so the periodic check can tell a real change from a snapshot it already sent.
-        if let Some(runtime) = self.call.as_mut()
-            && runtime.call.generation() == update.generation
-        {
-            runtime.last = update.clone();
-        }
-        self.emit(Event::Call(Box::new(update.clone())));
-        // Only the call this update is about: a call refused before it was placed must not end the
-        // one that made it busy.
-        if finished
-            && self
-                .call
-                .as_ref()
-                .is_some_and(|runtime| runtime.call.generation() == update.generation)
-            && let Some(runtime) = self.call.take()
-        {
-            self.file_finished_call(&runtime.call, &update);
-        }
-    }
-
-    /// Files a group call's people under the chat ids the rest of the app uses, as every other
-    /// `Jid` that reaches the window is: a privacy id becomes the phone number once it is known. Our
-    /// own entry on the roster is left out, since the call screen draws the others.
-    fn canonical_call(&self, mut update: CallUpdate) -> CallUpdate {
-        if let Some(group) = update.group.as_mut() {
-            group.caller = group.caller.as_deref().map(|id| self.canonical_str(id));
-            for person in &mut group.participants {
-                person.id = self.canonical_str(&person.id);
-            }
-            let me = self.me();
-            group.participants.retain(|person| person.id != me);
-        }
-        update
-    }
-
-    /// Ends the call ringing here if its ring lapsed with no word of its end (see
-    /// [`calls::Call::ring_lapsed`]), filing it as missed, so it no longer holds the call slot.
-    pub(super) fn let_lapsed_ring_go(&mut self) {
-        let now = std::time::Instant::now();
-        let update = self
-            .call
-            .as_mut()
-            .filter(|runtime| runtime.call.ring_lapsed(now))
-            .and_then(|runtime| runtime.call.lapse_ring());
-        if let Some(update) = update {
-            self.emit_call(update);
-        }
-    }
-
-    /// Whether a call is already up, which every entry point refuses to double. A ring that lapsed
-    /// is let go first: it is not a call, and it must not refuse every one that follows.
-    pub(super) fn call_busy(&mut self) -> bool {
-        self.let_lapsed_ring_go();
-        if self.call.is_some() {
-            log::warn!("[CALL] refusing a new call: one is already up");
-            return true;
-        }
-        false
-    }
-
-    /// Places the call the window is already showing as placing under `generation`.
-    ///
-    /// Every way this can stop short of an offer answers the window with that generation failed,
-    /// so the screen it drew at once says so and goes instead of waiting on a call that will never
-    /// ring. A call hung up while it was still placing (`cancel`) is let go without a word: the
-    /// window already took it down, and the peer was never rung.
-    pub(super) async fn start_call(
-        &mut self,
-        chat: ChatId,
-        video: bool,
-        generation: u64,
-        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        if crate::model::ChatKind::from_id(&chat) == crate::model::ChatKind::Group {
-            if !calls::group_calls_enabled() {
-                // The interface offers no button for it; the worker is the boundary all the same.
-                log::warn!("[CALL] refusing to start a group call: group calls are off");
-                let mut placing = CallUpdate::placing(generation, chat.to_string(), video);
-                placing.group = Some(calls::GroupCall::default());
-                self.emit_call(placing.not_placed());
-                return;
-            }
-            self.start_group_call(chat, video, generation, cancel).await;
-            return;
-        }
-        let placing = CallUpdate::placing(generation, chat.to_string(), video);
-        if self.blocklist.contains(&self.canonical_str(&chat)) {
-            self.emit(Event::Error("Unblock this contact to call them.".into()));
-            self.emit_call(placing.not_placed());
-            return;
-        }
-        if self.call_busy() {
-            self.emit_call(placing.not_placed());
-            return;
-        }
-        if !callable_chat(&chat) {
-            log::warn!("[CALL] refusing a call to a chat that is neither a person nor a group");
-            self.emit(Event::Error("Calls are one to one only".to_owned()));
-            self.emit_call(placing.not_placed());
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            log::warn!("[CALL] cannot start a call: WhatsApp is not connected");
-            self.emit(Event::Error(
-                "ZapFast is not connected to WhatsApp".to_owned(),
-            ));
-            self.emit_call(placing.not_placed());
-            return;
-        };
-        // A call opens on the system's default devices; the call screen's pickers move it to
-        // others while it runs.
-        let devices = self.emit_call_devices().await;
-        let camera = video
-            .then(|| calls::default_camera(&devices, None))
-            .flatten();
-        let placed = Call::place(
-            &client,
-            generation,
-            chat.to_string(),
-            video,
-            None,
-            None,
-            camera,
-            &cancel,
-        )
-        .await;
-        match placed {
-            Ok((call, frames)) => {
-                let mut runtime = CallRuntime::new(call, frames);
-                runtime.watch();
-                let update = runtime.call.update();
-                self.call = Some(runtime);
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    // Hung up while the offer was on its way: it is ended with the peer at once,
-                    // and filed like any call nobody answered.
-                    log::info!("[CALL] the call was hung up while it was being placed");
-                    self.hangup_call().await;
-                } else {
-                    self.emit_call(update);
-                }
-            }
-            Err(error) if error.is::<calls::Cancelled>() => {
-                log::info!("[CALL] {error}");
-                self.emit_call(placing.not_placed());
-            }
-            Err(error) => {
-                log::error!("[CALL] could not start the call: {error}");
-                self.emit(Event::Error(format!(
-                    "The call could not be started: {error}"
-                )));
-                self.emit_call(placing.not_placed());
-            }
-        }
-    }
-
-    /// Starts a call in the group `chat`, which the window is already showing as placing under
-    /// `generation`, the way [`Worker::start_call`] places a 1:1 call.
-    ///
-    /// The offer runs on a task of its own (the library waits for the call service's answer and
-    /// the relay before it hands the call back), and its answer comes back as
-    /// [`CallRuntimeEvent::GroupStarted`]. Until then the call reads as calling.
-    async fn start_group_call(
-        &mut self,
-        chat: ChatId,
-        video: bool,
-        generation: u64,
-        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let mut placing = CallUpdate::placing(generation, chat.to_string(), video);
-        placing.group = Some(calls::GroupCall::default());
-        if self.call_busy() {
-            self.emit_call(placing.not_placed());
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            log::warn!("[CALL] cannot start a call: WhatsApp is not connected");
-            self.emit(Event::Error(
-                "ZapFast is not connected to WhatsApp".to_owned(),
-            ));
-            self.emit_call(placing.not_placed());
-            return;
-        };
-        let devices = self.emit_call_devices().await;
-        let camera = video
-            .then(|| calls::default_camera(&devices, None))
-            .flatten();
-        let (done, answers) = async_channel::bounded(1);
-        let placed = Call::place_group(
-            &client,
-            generation,
-            chat.to_string(),
-            video,
-            camera,
-            &cancel,
-            done,
-        )
-        .await;
-        match placed {
-            Ok((call, frames)) => {
-                let (tx, events) = async_channel::bounded(1);
-                // The call service's answer, as the runtime's first event.
-                tokio::spawn(async move {
-                    if let Ok(answer) = answers.recv().await {
-                        let _ = tx.send(CallRuntimeEvent::GroupStarted(answer)).await;
-                    }
-                });
-                let runtime = CallRuntime::joining(call, frames, events);
-                let update = runtime.call.update();
-                self.call = Some(runtime);
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    log::info!("[CALL] the call was hung up while it was being placed");
-                    self.hangup_call().await;
-                } else {
-                    self.emit_call(update);
-                }
-            }
-            Err(error) if error.is::<calls::Cancelled>() => {
-                log::info!("[CALL] {error}");
-                self.emit_call(placing.not_placed());
-            }
-            Err(error) => {
-                log::error!("[CALL] could not start the group call: {error}");
-                self.emit(Event::Error(format!(
-                    "The call could not be started: {error}"
-                )));
-                self.emit_call(placing.not_placed());
-            }
-        }
-    }
-
-    /// Joins a call link the window is already showing as placing under `generation`.
-    ///
-    /// The join itself runs on a task of its own (the call service may hold us in its waiting
-    /// room), and its answer comes back as [`CallRuntimeEvent::LinkJoined`]. A call link belongs
-    /// to no chat, so it is drawn under its roster and filed nowhere.
-    pub(super) async fn join_call_link(
-        &mut self,
-        token: String,
-        video: bool,
-        generation: u64,
-        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let mut placing = CallUpdate::placing(generation, String::new(), video);
-        placing.group = Some(calls::GroupCall {
-            link: true,
-            ..calls::GroupCall::default()
-        });
-        if !calls::group_calls_enabled() {
-            log::warn!("[CALL] not joining a call link: group calls are off");
-            self.emit(Event::Error(calls::CALL_LINKS_OFF.to_owned()));
-            self.emit_call(placing.not_placed());
-            return;
-        }
-        if self.call_busy() {
-            self.emit_call(placing.not_placed());
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            log::warn!("[CALL] cannot join a call link: WhatsApp is not connected");
-            self.emit(Event::Error(
-                "ZapFast is not connected to WhatsApp".to_owned(),
-            ));
-            self.emit_call(placing.not_placed());
-            return;
-        };
-        let devices = self.emit_call_devices().await;
-        let camera = video
-            .then(|| calls::default_camera(&devices, None))
-            .flatten();
-        let (done, answers) = async_channel::bounded(1);
-        let joined =
-            Call::join_link(&client, generation, token, video, camera, &cancel, done).await;
-        match joined {
-            Ok((call, frames)) => {
-                let (tx, events) = async_channel::bounded(1);
-                // The join's answer, as the runtime's first event.
-                tokio::spawn(async move {
-                    if let Ok(answer) = answers.recv().await {
-                        let _ = tx.send(CallRuntimeEvent::LinkJoined(answer)).await;
-                    }
-                });
-                let runtime = CallRuntime::joining(call, frames, events);
-                let update = runtime.call.update();
-                self.call = Some(runtime);
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    self.hangup_call().await;
-                } else {
-                    self.emit_call(update);
-                }
-            }
-            Err(error) if error.is::<calls::Cancelled>() => {
-                self.emit_call(placing.not_placed());
-            }
-            Err(error) => {
-                log::error!("[CALL] could not join the call link: {error}");
-                self.emit(Event::Error(format!(
-                    "The call link could not be joined: {error}"
-                )));
-                self.emit_call(placing.not_placed());
-            }
-        }
-    }
-
-    pub(super) async fn answer_call(&mut self) {
-        // A second Accept that arrived while the first was being answered finds the offer already
-        // spent. The call it names is the one just picked up, so it is not ours to fail.
-        if self
-            .call
-            .as_ref()
-            .is_some_and(|runtime| !runtime.call.answerable())
-        {
-            log::info!("[CALL] ignoring an answer for a call that is no longer ringing");
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let update = match self.call.as_mut() {
-            Some(runtime) => {
-                // Whatever the user picked while the phone was ringing is what the media binds to,
-                // checked against the machine so one that vanished falls back rather than opening a
-                // stream that can never deliver.
-                let (microphone, speaker, camera) = runtime.call.selections();
-                let resolved =
-                    calls::resolve_devices(&discover_devices().await, microphone, speaker, camera);
-                let answered = runtime
-                    .call
-                    .answer(
-                        &client,
-                        resolved.microphone,
-                        resolved.speaker,
-                        resolved.camera,
-                    )
-                    .await;
-                match answered {
-                    Ok(frames) => {
-                        if frames.is_some() {
-                            runtime.frames = frames;
-                        }
-                        runtime.call.set_lost_devices(resolved.lost_devices);
-                        runtime.watch();
-                        Some(runtime.call.update())
-                    }
-                    Err(error) => {
-                        log::error!("[CALL] could not answer the call: {error}");
-                        let update = runtime.call.abandon(&client).await;
-                        self.emit(Event::Error(format!(
-                            "The call could not be answered: {error}"
-                        )));
-                        Some(update)
-                    }
-                }
-            }
-            None => None,
-        };
-        if let Some(update) = update {
-            self.emit_call(update);
-        }
-    }
-
-    pub(super) async fn decline_call(&mut self) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let update = match self.call.as_mut() {
-            Some(runtime) => match runtime.call.decline(&client).await {
-                Ok(()) => Some(runtime.call.update()),
-                Err(error) => {
-                    log::error!("[CALL] could not decline the call: {error}");
-                    return;
-                }
-            },
-            None => None,
-        };
-        if let Some(update) = update {
-            self.emit_call(update);
-        }
-    }
-
-    pub(super) async fn hangup_call(&mut self) {
-        let client = self.client.clone();
-        let update = match self.call.as_mut() {
-            Some(runtime) => Some(runtime.call.hangup(client.as_ref()).await),
-            None => None,
-        };
-        if let Some(update) = update {
-            self.emit_call(update);
-        }
-    }
-
-    pub(super) async fn set_call_muted(&mut self, muted: bool) {
-        let update = match self.call.as_mut() {
-            Some(runtime) => runtime.call.set_muted(muted).await,
-            None => None,
-        };
-        if let Some(update) = update {
-            self.emit_call(update);
-        }
-    }
-
-    pub(super) async fn set_call_camera(&mut self, on: bool) {
-        let outcome = match self.call.as_mut() {
-            Some(runtime) => {
-                if on && !runtime.call.is_video() {
-                    // A voice call: ask the peer for video, or answer the peer who asked, and start
-                    // draining the frames it brings, from the first camera the machine reports.
-                    let camera = calls::default_camera(&self.call_devices, None);
-                    match runtime.call.upgrade_to_video(camera).await {
-                        Ok(frames) => {
-                            if frames.is_some() {
-                                runtime.frames = frames;
-                            }
-                            Ok(runtime.call.update())
-                        }
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    runtime.call.set_camera(on).await
-                }
-            }
-            None => return,
-        };
-        match outcome {
-            Ok(update) => self.emit_call(update),
-            Err(error) => {
-                log::error!("[CALL] the camera could not be toggled: {error}");
-                self.emit(Event::Error(error.to_string()));
-            }
-        }
-    }
-
-    pub(super) fn set_call_microphone(&mut self, device: Option<String>) {
-        let update = self
-            .call
-            .as_mut()
-            .map(|runtime| runtime.call.set_microphone(device));
-        if let Some(update) = update {
-            self.emit_call(update);
-        }
-    }
-
-    pub(super) fn set_call_speaker(&mut self, device: Option<String>) {
-        let update = self
-            .call
-            .as_mut()
-            .map(|runtime| runtime.call.set_speaker(device));
-        if let Some(update) = update {
-            self.emit_call(update);
-        }
-    }
-
-    pub(super) async fn set_call_camera_device(&mut self, device: Option<String>) {
-        // `None` is the picker's "First camera": a camera has no system default, so it is read as
-        // the first camera the machine reports, the same reading a call's startup applies.
-        let device = calls::default_camera(&self.call_devices, device);
-        let outcome = match self.call.as_mut() {
-            Some(runtime) => Some(runtime.call.set_camera_device(device).await),
-            None => None,
-        };
-        match outcome {
-            Some(Ok(update)) => self.emit_call(update),
-            Some(Err(error)) => {
-                log::error!("[CALL] the camera could not be switched: {error}");
-                self.emit(Event::Error(error.to_string()));
-            }
-            None => {}
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Backend events
-    // -----------------------------------------------------------------------
-
-    /// One event from the current call's media plane.
-    pub(super) fn call_runtime(&mut self, event: CallRuntimeEvent) {
-        let mut refused = None;
-        let mut group_refused = None;
-        let update = match self.call.as_mut() {
-            Some(runtime) => match event {
-                CallRuntimeEvent::LinkJoined(joined) => {
-                    refused = joined.as_ref().err().cloned();
-                    let update = runtime.call.link_joined(joined);
-                    runtime.watch();
-                    update
-                }
-                CallRuntimeEvent::GroupStarted(started) => {
-                    let live = runtime.call.phase().is_live();
-                    group_refused = started.as_ref().err().filter(|_| live).cloned();
-                    let update = runtime.call.group_started(started);
-                    runtime.watch();
-                    update
-                }
-                CallRuntimeEvent::Ended => runtime.call.media_ended(),
-                CallRuntimeEvent::Media(media) => {
-                    if matches!(media, CallEvent::RelayAllocated)
-                        && runtime.call.is_video()
-                        && let Some(handle) = runtime.call.handle()
-                    {
-                        // A decoder cannot start on a delta frame, so ask for an IDR at once.
-                        handle.request_peer_keyframe(KeyframeUrgency::Immediate);
-                    }
-                    runtime.call.media(&media)
-                }
-            },
-            None => None,
-        };
-        if let Some(error) = refused {
-            self.emit(Event::Error(format!(
-                "The call link could not be joined: {error}"
-            )));
-        }
-        if let Some(refusal) = group_refused {
-            self.emit(Event::Error(group_refusal_text(&refusal)));
-        }
-        if let Some(update) = update {
-            self.emit_call(update);
-        }
-    }
-
-    /// One video frame from the current call, straight to the UI.
-    pub(super) fn call_frame(&mut self, tick: VideoTick) {
-        match tick {
-            VideoTick::Lost => {
-                if let Some(handle) = self.call.as_ref().and_then(|runtime| runtime.call.handle()) {
-                    handle.request_peer_keyframe(KeyframeUrgency::Coalesced);
-                }
-            }
-            VideoTick::Local(image) => {
-                self.emit(Event::CallVideo {
-                    local: Some(image),
-                    remote: None,
-                    from: None,
-                });
-            }
-            VideoTick::RemoteFrom { sender, image } => {
-                // A group member's picture, for their own tile, under the id their tile has.
-                let Some((id, first)) = self
-                    .call
-                    .as_mut()
-                    .and_then(|runtime| runtime.call.group_picture(&sender))
-                else {
-                    return;
-                };
-                self.emit(Event::CallVideo {
-                    local: None,
-                    remote: Some(image),
-                    from: Some(self.canonical_str(&id)),
-                });
-                // Their tile turns from their photo to their picture.
-                if first && let Some(runtime) = self.call.as_ref() {
-                    let update = self.canonical_call(runtime.call.update());
-                    self.emit(Event::Call(Box::new(update)));
-                }
-            }
-            VideoTick::Remote(image) => {
-                let first = self
-                    .call
-                    .as_mut()
-                    .is_some_and(|runtime| runtime.call.saw_remote_video());
-                // The flag is what the UI gates the picture on, so a frame that arrives after the
-                // peer said their video stopped is not drawn: it is a picture of a stream that has
-                // ended, and showing it would contradict the state the peer just sent.
-                let still_sending = self
-                    .call
-                    .as_ref()
-                    .is_none_or(|runtime| runtime.call.peer_video_visible());
-                if still_sending {
-                    self.emit(Event::CallVideo {
-                        local: None,
-                        remote: Some(image),
-                        from: None,
-                    });
-                }
-                if first && let Some(runtime) = self.call.as_ref() {
-                    let update = self.canonical_call(runtime.call.update());
-                    self.emit(Event::Call(Box::new(update)));
-                }
-            }
-        }
-    }
-
-    /// Routes one inbound `<call>` stanza: either it belongs to the call we own, or it is a new
-    /// offer that should ring.
-    ///
-    /// This is where an outgoing call learns it was answered, rejected, or ended, so the phase the
-    /// UI shows is the peer's, not the dialer's.
-    pub(super) async fn call_signaling(&mut self, incoming: &IncomingCall) {
+    /// Routes one inbound `<call>` stanza: either it ends a call ringing on the phone, or it is a
+    /// new offer to tell the window about.
+    pub(super) fn call_signaling(&mut self, incoming: &IncomingCall) {
         let action = &incoming.action;
-        let mine = self
-            .call
-            .as_ref()
-            .is_some_and(|runtime| runtime.call.call_id() == action.call_id());
-        if mine {
-            let update = self
-                .call
-                .as_mut()
-                .and_then(|runtime| runtime.call.signaling(action));
-            if let Some(update) = update {
-                self.emit_call(update);
-            }
-            return;
-        }
         if let Some(index) = self.phone_only_call(action.call_id()) {
-            if let Some(update) = self.phone_only_calls[index].signaling(action) {
-                self.phone_only_changed(index, update);
+            if self.phone_only_calls[index].signaling(action) {
+                self.phone_only_ended(index);
             }
             return;
         }
         if !calls::is_offer(action) {
             return;
         }
-        // A group call this device cannot join yet rings on the phone alone. Nothing goes back to
-        // WhatsApp, not even while another call is up here, since a refusal could stop the phone
-        // ringing; the window only says who is calling and to answer there.
         let group = calls::offer_is_group(incoming);
-        if group && !calls::group_calls_enabled() {
-            self.ring_on_phone_only(incoming);
-            return;
-        }
-        if self.call_busy() {
-            // Refuse it to the caller rather than dropping it. An offer that is only dropped leaves
-            // the other side ringing until its own protocol timeout, believing this device might
-            // still answer; a real `<reject>` ends it there and then. The call that is already up
-            // is untouched: this is the second offer's own call id being refused, not ours.
-            match self.client.as_ref() {
-                Some(client) => match client.voip().reject(incoming).await {
-                    Ok(()) => log::info!(
-                        "[CALL] refused a second offer while one is up call_id={}",
-                        action.call_id()
-                    ),
-                    Err(error) => {
-                        log::warn!("[CALL] a second offer could not be refused: {error}")
-                    }
-                },
-                None => log::warn!("[CALL] no client to refuse a second offer with"),
-            }
-            return;
-        }
         let chat = self.offer_chat(incoming, group);
-        // A broadcast or newsletter offer never reaches the call surface, and neither does a
-        // group's offer that names something other than a group. The worker is the boundary: such
-        // an offer is refused here rather than rung, so no call is created and no history entry is
-        // written.
-        //
-        // Refuse it to the caller instead of only dropping it: a dropped offer leaves the other
-        // side ringing until its own protocol timeout, believing this device might still answer,
-        // while a real `<reject>` ends it there and then.
+        // A broadcast or newsletter offer is no chat's call, and neither is a group's offer that
+        // names something other than a group.
         if !rings_in(&chat, group) {
-            match self.client.as_ref() {
-                Some(client) => match client.voip().reject(incoming).await {
-                    Ok(()) => log::warn!(
-                        "[CALL] refused an incoming offer from a chat that cannot be called group={group}"
-                    ),
-                    Err(error) => {
-                        log::warn!("[CALL] a non-direct offer could not be refused: {error}")
-                    }
-                },
-                None => log::warn!("[CALL] no client to refuse a non-direct offer with"),
-            }
+            log::warn!("[CALL] ignored an offer from a chat that cannot be called group={group}");
             return;
         }
-        let video = calls::offer_is_video(action);
-        let call = Call::ringing(chat, Box::new(incoming.clone()), video);
-        let update = call.update();
-        self.call = Some(CallRuntime::new(call, None));
-        self.emit_call_devices().await;
-        self.emit_call(update);
+        // A group call names who rang; a one-to-one call's caller is its chat.
+        let caller = group.then(|| self.canonical(&calls::offer_caller(incoming)));
+        let call = RingingCall::new(chat, caller, incoming);
+        let notice = call.notice();
+        if self.phone_only_calls.len() >= MAX_PHONE_ONLY_CALLS {
+            self.phone_only_calls.remove(0);
+        }
+        self.phone_only_calls.push(call);
+        self.emit(Event::PhoneOnlyCall(Box::new(notice)));
     }
 
     /// The chat an offer rings in. A group call rings under its group, as WhatsApp files it; a
     /// call among several people with no group behind it rings under the person who started it.
-    /// Either way the roster the offer carried says who else is on it.
     fn offer_chat(&self, incoming: &IncomingCall, group: bool) -> ChatId {
         match calls::offer_group(incoming) {
             Some(jid) => self.canonical(&jid),
@@ -838,178 +52,70 @@ impl Worker {
         }
     }
 
-    /// Keeps a group call's offer that only the phone can answer while group calls are off, and
-    /// tells the window, which says who is calling and to answer on the phone. The call is not
-    /// this worker's call: it takes no devices, never rings here, and leaves the worker free for
-    /// another. It is filed in its group as it ends, as a call that rang here would be.
-    fn ring_on_phone_only(&mut self, incoming: &IncomingCall) {
-        let chat = self.offer_chat(incoming, true);
-        // An offer naming something other than a group is no group's call to tell anyone about.
-        if !rings_in(&chat, true) {
-            log::warn!("[CALL] ignored a group offer from a chat that cannot be called");
-            return;
-        }
-        let video = calls::offer_is_video(&incoming.action);
-        let call = Call::ringing(chat, Box::new(incoming.clone()), video);
-        log::info!(
-            "[CALL] a group call rings on the phone only, group calls are off call_id={}",
-            call.call_id()
-        );
-        let update = self.canonical_call(call.update());
-        if self.phone_only_calls.len() >= MAX_PHONE_ONLY_CALLS {
-            self.phone_only_calls.remove(0);
-        }
-        self.phone_only_calls.push(call);
-        self.emit(Event::PhoneOnlyCall(Box::new(update)));
-    }
-
-    /// Where the call `call_id` is among the group calls ringing on the phone only.
+    /// Where the call `call_id` is among the calls ringing on the phone.
     fn phone_only_call(&self, call_id: &str) -> Option<usize> {
         self.phone_only_calls
             .iter()
             .position(|call| call.call_id() == call_id)
     }
 
-    /// A group call ringing on the phone only moved on: once it is over it is filed in its group
-    /// and the window takes back its word about it.
-    fn phone_only_changed(&mut self, index: usize, update: CallUpdate) {
-        if update.phase.is_live() {
-            return;
-        }
+    /// A call ringing on the phone is over: it is filed in its chat and the window takes back its
+    /// word about it.
+    fn phone_only_ended(&mut self, index: usize) {
         let call = self.phone_only_calls.remove(index);
-        let update = self.canonical_call(update);
-        self.file_finished_call(&call, &update);
-        self.emit(Event::PhoneOnlyCall(Box::new(update)));
+        self.file_finished_call(&call);
+        self.emit(Event::PhoneOnlyCall(Box::new(call.notice())));
     }
 
-    /// A call we were ringing for was resolved on another of the account's devices (`elsewhere`
+    /// A call ringing on the phone was resolved on another of the account's devices (`elsewhere`
     /// says how), or the caller gave up before anyone answered (`None`).
     ///
-    /// Returns whether the call was this worker's own, which files its entry as it ends.
+    /// Returns whether the call was one this worker knew of, which files its entry as it ends.
     pub(super) fn call_resolved(
         &mut self,
         call_id: &str,
         elsewhere: Option<calls::CallOutcome>,
     ) -> bool {
-        let mut mine = false;
-        let update = match self.call.as_mut() {
-            Some(runtime) if runtime.call.call_id() == call_id => {
-                mine = true;
-                runtime.call.resolved_elsewhere(elsewhere)
-            }
-            _ => None,
+        let Some(index) = self.phone_only_call(call_id) else {
+            return false;
         };
-        if let Some(update) = update {
-            self.emit_call(update);
+        if self.phone_only_calls[index].resolved_elsewhere(elsewhere) {
+            self.phone_only_ended(index);
         }
-        if let Some(index) = self.phone_only_call(call_id) {
-            mine = true;
-            if let Some(update) = self.phone_only_calls[index].resolved_elsewhere(elsewhere) {
-                self.phone_only_changed(index, update);
-            }
-        }
-        mine
+        true
     }
 
-    /// Releases the call on the way out, so quitting leaves no child process or task behind.
-    pub(super) async fn shutdown_call(&mut self) {
-        if let Some(mut runtime) = self.call.take() {
-            let update = runtime.call.hangup(self.client.as_ref()).await;
-            let update = self.canonical_call(update);
-            // The window lets the call go as it lets any other finished one.
-            self.emit(Event::Call(Box::new(update.clone())));
-            self.file_finished_call(&runtime.call, &update);
+    /// Re-sends the calls still ringing after privacy recovery, since their notices are withheld
+    /// while the lock state is unknown.
+    pub(super) fn replay_ringing_calls(&mut self) {
+        let notices: Vec<calls::PhoneCall> = self
+            .phone_only_calls
+            .iter()
+            .map(RingingCall::notice)
+            .collect();
+        for notice in notices {
+            self.emit(Event::PhoneOnlyCall(Box::new(notice)));
         }
     }
 
-    /// Keeps a live call's picture of the machine honest.
-    ///
-    /// A device the user picked can disappear mid-call — a Bluetooth headset switching off, a camera
-    /// unplugged, a sound card taken over by another app — and nothing here ends the call over it.
-    /// The stream behind it is rebound to the system default, a camera that stopped is stopped for
-    /// the peer as well, and the snapshot carries the reason, so the picker stops claiming a device
-    /// that is not there.
-    ///
-    /// The fresh list is also published when it changed, so a device that came or went shows up in
-    /// the pickers without anyone pressing anything.
-    pub(super) async fn reconcile_call(&mut self) {
-        // A ring whose end never arrived goes on the heartbeat too, so its surface does not stay up.
-        self.let_lapsed_ring_go();
-        if self
-            .call
-            .as_ref()
-            .is_none_or(|runtime| !runtime.call.phase().is_live())
+    /// Ends the calls whose ring lapsed with no word of their end (see
+    /// [`RingingCall::ring_lapsed`]), filing each as missed.
+    pub(super) fn let_lapsed_rings_go(&mut self) {
+        let now = std::time::Instant::now();
+        while let Some(index) = self
+            .phone_only_calls
+            .iter()
+            .position(|call| call.ring_lapsed(now))
         {
-            return;
-        }
-        // Once per heartbeat, the engine's own counters for this call. A call that is up but carrying
-        // no audio is otherwise indistinguishable in a bug report from one where nobody spoke, and
-        // these numbers are what tell the two apart.
-        if let Some(runtime) = self.call.as_mut() {
-            runtime.call.check_video_queue();
-            runtime.call.budget_video_fec();
-            runtime.call.log_media_stats();
-        }
-        // Discovery opens every audio device and asks every camera to name itself, so it runs on a
-        // blocking thread rather than on the worker's async loop: a slow device must not hold up
-        // message handling or the call's own events.
-        let devices = discover_devices().await;
-        // Read before the fresh list replaces it: a device that just went away is still named in
-        // here by the description the user saw.
-        let known = self.call_devices.clone();
-        if devices != known {
-            self.call_devices = devices.clone();
-            self.emit(Event::CallDevices(Box::new(devices.clone())));
-        }
-        let mut lost = Vec::new();
-        if let Some(runtime) = self.call.as_mut() {
-            lost.extend(runtime.call.take_stream_fallbacks());
-            lost.extend(runtime.call.verify_devices(&devices).await);
-            if runtime.call.camera_stalled()
-                && let Err(error) = runtime.call.set_camera(false).await
-            {
-                log::warn!("[CALL] the peer was not told the camera stopped: {error}");
-            }
-        }
-        if !lost.is_empty() {
-            // Worded by the call screen, which knows the reader's language; the log says it plainly.
-            let lost: Vec<calls::LostDevice> = lost
-                .into_iter()
-                .map(|(kind, id)| {
-                    let name = calls::device_name(&known, kind, &id);
-                    log::warn!("[CALL] {kind:?} \"{name}\" is not available any more");
-                    calls::LostDevice { kind, name }
-                })
-                .collect();
-            if let Some(runtime) = self.call.as_mut() {
-                runtime.call.set_lost_devices(lost);
-            }
-        }
-        // Compared against the snapshot the UI was handed, so a camera that stopped on its own or a
-        // mute another device set reaches the screen even though no user pressed anything.
-        let current = self
-            .call
-            .as_ref()
-            .map(|runtime| self.canonical_call(runtime.call.update()));
-        let changed = self
-            .call
-            .as_mut()
-            .zip(current)
-            .and_then(|(runtime, current)| {
-                let changed = current != runtime.last;
-                runtime.last = current.clone();
-                changed.then_some(current)
-            });
-        if let Some(update) = changed {
-            self.emit_call(update);
+            self.phone_only_calls[index].lapse_ring();
+            self.phone_only_ended(index);
         }
     }
 }
 
-/// How many group calls ringing on the phone only are kept at once. A call the phone never says
-/// the end of is let go once this many newer ones have come.
+/// How many calls ringing on the phone are kept at once. A call the phone never says the end of
+/// is let go once this many newer ones have come.
 const MAX_PHONE_ONLY_CALLS: usize = 4;
-
 /// A call to file among a chat's messages.
 pub(super) struct CallEntry {
     pub chat: ChatId,
@@ -1137,53 +243,23 @@ impl Worker {
         }
     }
 
-    /// Files a call this worker took part in once it is over.
-    fn file_finished_call(&mut self, call: &Call, update: &CallUpdate) {
-        let Some(status) = update.outcome else {
+    /// Files a call that rang on the phone once it is over.
+    fn file_finished_call(&mut self, call: &RingingCall) {
+        let Some(status) = call.outcome() else {
             return;
         };
-        // A call joined through a link belongs to no chat, and is filed under
-        // the id kept for such calls.
-        let link = update.group.as_ref().is_some_and(|group| group.link);
-        // Everyone the call service's roster reported as on the call, minus our own entry, plus
-        // this account when its own outcome says it was there: the service lists our entry on a
-        // call we started, and a call that only rang here must not put us on it.
-        let participants = call.group_people().and_then(|people| {
-            let me = self.me();
-            // The archive's canonical id is what tells one person from another: a participant
-            // named once by privacy id and once by phone number is counted once.
-            let mut others: Vec<String> = people
-                .iter()
-                .map(|id| self.canonical_str(id.as_str()))
-                .filter(|id| *id != me)
-                .collect();
-            others.sort_unstable();
-            others.dedup();
-            // A call cut off before it was up never put this account on it, whatever the
-            // service calls the outcome.
-            let was_up = update.started.is_some();
-            let on_call = account_was_on_call(status)
-                && (status != calls::CallOutcome::ConnectionLost || was_up);
-            let count = others.len() as u32 + u32::from(on_call);
-            (count > 0).then_some(count)
-        });
         self.file_call_entry(CallEntry {
-            chat: if link {
-                crate::model::CALL_LINK_CHAT.to_owned()
-            } else {
-                update.chat.clone()
-            },
-            caller: update.group.as_ref().and_then(|group| group.caller.clone()),
+            chat: call.chat().to_owned(),
+            caller: call.caller().map(str::to_owned),
             call_id: call.call_id().to_owned(),
-            from_me: update.direction == crate::model::CallDirection::Outgoing,
+            from_me: false,
             timestamp: call.began(),
-            video: call.carried_video(),
+            video: call.is_video(),
             status,
-            duration: update
-                .started
-                .map_or(0, |started| started.elapsed().as_secs()),
+            duration: 0,
             group: call.is_group(),
-            participants,
+            // Who was on it is the phone's to say: its own call log files the count.
+            participants: None,
         });
     }
 
@@ -1287,6 +363,7 @@ impl Worker {
         }
     }
 }
+
 
 /// What a call-log record says became of a call; `None` for a call that has
 /// not happened yet or is still going on.
@@ -1397,37 +474,6 @@ pub(super) fn missed_call_stub(stub: wa::web_message_info::StubType) -> Option<C
     })
 }
 
-/// Device discovery off the worker thread: enumerating opens every audio device to name it, so it
-/// runs on a blocking thread rather than on the async loop, where a slow device would hold up
-/// message handling and the call's own events.
-async fn discover_devices() -> calls::DeviceList {
-    tokio::task::spawn_blocking(calls::devices)
-        .await
-        .unwrap_or_default()
-}
-
-/// What the window says when the call service refused a group call we started. The plain words
-/// are a catalog key the window translates; any other refusal keeps the generic failure.
-fn group_refusal_text(refusal: &calls::GroupRefusal) -> String {
-    if refusal.not_enabled {
-        calls::GROUP_CALLS_NOT_ENABLED.to_owned()
-    } else {
-        format!("The call could not be started: {}", refusal.detail)
-    }
-}
-
-/// Whether a chat can take a one-to-one call.
-///
-/// The interface only draws the call buttons on a person's chat or a group's (which goes to
-/// [`Worker::start_group_call`]), but the worker is the boundary rather than the interface: a
-/// channel or a broadcast list reaching the 1:1 builder would be refused by the protocol at best
-/// and misbehave at worst, so the JID is checked here as well.
-fn callable_chat(chat: &str) -> bool {
-    matches!(
-        crate::model::ChatKind::from_id(chat),
-        crate::model::ChatKind::Direct
-    )
-}
 
 /// Whether an offer may ring in `chat`: a one-to-one offer in a direct chat, a group call's in its
 /// group, or, for a call among several people with no group behind it, in its creator's chat.
@@ -1443,173 +489,31 @@ fn rings_in(chat: &str, group: bool) -> bool {
 mod tests {
     use super::*;
 
-    /// A call that rang here and whose end never arrived must not keep the account busy: the next
-    /// offer would be refused at once, and the caller would hear one ring and the call drop.
+
+    /// A call ringing on the phone is told to the window, sends WhatsApp nothing, and is filed in
+    /// its chat as it ends, under the member who rang for a group's.
     #[test]
-    fn a_ring_whose_end_never_came_does_not_refuse_the_next_call() {
-        use crate::calls::test_offers::{GROUP, group_offer};
-        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
-        let mut call = Call::ringing(GROUP.to_owned(), Box::new(group_offer(Vec::new())), false);
-        call.rang_ago(calls::RING_LIMIT - std::time::Duration::from_secs(5));
-        worker.call = Some(CallRuntime::new(call, None));
-
-        // Still ringing: a second offer meets a busy account.
-        assert!(
-            worker.call_busy(),
-            "a call that is still ringing holds the slot"
-        );
-
-        // Rung past any offer with no word of its end: the slot is free again.
-        if let Some(runtime) = worker.call.as_mut() {
-            runtime
-                .call
-                .rang_ago(calls::RING_LIMIT + std::time::Duration::from_secs(1));
-        }
-        assert!(!worker.call_busy(), "a lapsed ring frees the slot");
-        assert!(worker.call.is_none());
-        let ended = events
-            .try_iter()
-            .find_map(|event| match event {
-                Event::Call(update) => Some(update),
-                _ => None,
-            })
-            .expect("the window hears the ring ended");
-        assert_eq!(ended.phase, calls::CallPhase::Failed);
-        assert_eq!(ended.outcome, Some(calls::CallOutcome::Missed));
-    }
-
-    /// A second Accept clicked while the first answer was on its way reaches the worker after the
-    /// call is up. It leaves that call alone: no error, no teardown, no update (#1024).
-    #[tokio::test]
-    async fn a_second_answer_leaves_the_answered_call_up() {
-        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
-        let call = Call::test_answered(crate::calls::test_offers::GROUP);
-        worker.call = Some(CallRuntime::new(call, None));
-        worker.answer_call().await;
-        let call = &worker.call.as_ref().expect("the call is still here").call;
-        assert_eq!(call.phase(), calls::CallPhase::Accepted);
-        let events: Vec<Event> = events.try_iter().collect();
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, Event::Error(_) | Event::Call(_))),
-            "nothing is reported for an answer that came twice"
-        );
-    }
-
-    /// A group call reaches the window under the app's own ids, without our own roster entry, and
-    /// is filed in its group, under the member who rang, once it is over.
-    #[test]
-    fn a_group_call_is_drawn_and_filed_under_its_group() {
-        use crate::calls::test_offers::{GROUP, group_offer, member};
-        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
-        worker.archive.ensure_chat(GROUP, "Book club").unwrap();
-        // The caller's privacy id is known to be this phone number; ours is our own.
-        worker
-            .lid_to_pn
-            .insert("200000000000001".to_owned(), "15550002222".to_owned());
-        worker.me_lid = Some("200000000000009@lid".to_owned());
-        let incoming = group_offer(vec![
-            member("200000000000001", true),
-            member("200000000000002", true),
-            member("200000000000009", true),
-        ]);
-        let call = Call::ringing(GROUP.to_owned(), Box::new(incoming), false);
-        let update = call.update();
-        worker.call = Some(CallRuntime::new(call, None));
-        worker.emit_call(update);
-        let drawn = events
-            .try_iter()
-            .find_map(|event| match event {
-                Event::Call(update) => Some(update),
-                _ => None,
-            })
-            .expect("the call rings");
-        assert_eq!(drawn.chat, GROUP);
-        let group = drawn.group.expect("a group call");
-        assert_eq!(group.caller.as_deref(), Some("15550002222@s.whatsapp.net"));
-        let ids: Vec<&str> = group.participants.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            ["15550002222@s.whatsapp.net", "200000000000002@lid"],
-            "named by phone number where known, and without us"
-        );
-
-        // A member's picture reaches the window under their chat id, and turns their tile.
-        let image = std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::BLACK));
-        worker.call_frame(VideoTick::RemoteFrom {
-            sender: "200000000000001:5@lid".parse().unwrap(),
-            image,
-        });
-        let events: Vec<Event> = events.try_iter().collect();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            Event::CallVideo { from: Some(id), remote: Some(_), .. }
-                if id == "15550002222@s.whatsapp.net"
-        )));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            Event::Call(update) if update.group.as_ref().is_some_and(|group| group.participants[0].video)
-        )));
-
-        // The caller gives up before we answer: a missed group call, in the group.
-        assert!(worker.call_resolved(crate::calls::test_offers::CALL_ID, None));
-        let filed = worker.archive.call_log(10).unwrap();
-        assert_eq!(filed.len(), 1);
-        let entry = &filed[0];
-        assert_eq!(entry.chat, GROUP);
-        assert_eq!(entry.sender, "15550002222@s.whatsapp.net");
-        assert!(!entry.from_me);
-        assert!(matches!(
-            entry.content,
-            Content::Call {
-                group: true,
-                status: calls::CallOutcome::Missed,
-                ..
-            }
-        ));
-    }
-
-    /// With group calls off, a group's offer never becomes this worker's call: the window is told
-    /// who is calling, nothing is sent back, the worker stays free for another call, and the call
-    /// is filed in its group as it ends, as one that rang here and was answered on the phone.
-    #[tokio::test]
-    async fn with_group_calls_off_a_group_call_rings_on_the_phone_only() {
-        use crate::calls::test_offers::{CALL_ID, GROUP, group_offer, member};
-        let _off = calls::override_group_calls(false);
+    fn a_group_call_rings_on_the_phone_and_is_filed_in_its_group() {
+        use crate::calls::test_offers::{CALL_ID, GROUP, group_offer};
         let (mut worker, events, _, _) = super::super::receipt_tests::worker();
         worker.archive.ensure_chat(GROUP, "Book club").unwrap();
         worker
             .lid_to_pn
             .insert("200000000000001".to_owned(), "15550002222".to_owned());
-        let incoming = group_offer(vec![
-            member("200000000000001", true),
-            member("200000000000002", false),
-        ]);
-        worker.call_signaling(&incoming).await;
-        assert!(worker.call.is_none(), "the worker stays free");
-        let first: Vec<Event> = events.try_iter().collect();
-        assert!(
-            !first.iter().any(|event| matches!(event, Event::Call(_))),
-            "no call screen"
-        );
-        let told = first
-            .iter()
+        let incoming = group_offer();
+        worker.call_signaling(&incoming);
+        let told = events
+            .try_iter()
             .find_map(|event| match event {
-                Event::PhoneOnlyCall(update) => Some(update),
+                Event::PhoneOnlyCall(notice) => Some(notice),
                 _ => None,
             })
             .expect("the window is told");
         assert_eq!(told.chat, GROUP);
-        assert_eq!(told.phase, calls::CallPhase::Incoming);
-        assert_eq!(
-            told.group
-                .as_ref()
-                .and_then(|group| group.caller.as_deref()),
-            Some("15550002222@s.whatsapp.net")
-        );
+        assert!(told.ringing && told.group);
+        assert_eq!(told.caller.as_deref(), Some("15550002222@s.whatsapp.net"));
         // The same offer again is the same call.
-        worker.call_signaling(&incoming).await;
+        worker.call_signaling(&incoming);
         assert_eq!(worker.phone_only_calls.len(), 1);
 
         // Answered on the phone: filed in the group, and the window takes its word back.
@@ -1619,6 +523,7 @@ mod tests {
         assert_eq!(filed.len(), 1);
         assert_eq!(filed[0].chat, GROUP);
         assert_eq!(filed[0].sender, "15550002222@s.whatsapp.net");
+        assert!(!filed[0].from_me);
         assert!(matches!(
             filed[0].content,
             Content::Call {
@@ -1629,44 +534,58 @@ mod tests {
         ));
         assert!(events.try_iter().any(|event| matches!(
             event,
-            Event::PhoneOnlyCall(update) if !update.phase.is_live()
+            Event::PhoneOnlyCall(notice) if !notice.ringing
         )));
     }
 
-    /// With group calls off, a group call or a call link cannot be started here even if asked:
-    /// the window hears it was not placed, and a link says why.
-    #[tokio::test]
-    async fn with_group_calls_off_nothing_starts_a_group_call() {
-        let _off = calls::override_group_calls(false);
-        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        worker
-            .start_call(
-                "120363000000000009@g.us".to_owned(),
-                false,
-                7,
-                cancel.clone(),
-            )
-            .await;
-        worker
-            .join_call_link("AbCdEf1234567890".to_owned(), true, 8, cancel)
-            .await;
-        assert!(worker.call.is_none());
-        let events: Vec<Event> = events.try_iter().collect();
-        for generation in [7, 8] {
-            assert!(
-                events.iter().any(|event| matches!(
-                    event,
-                    Event::Call(update) if update.generation == generation && !update.phase.is_live()
-                )),
-                "{generation} was not placed"
-            );
-        }
-        assert!(events.iter().any(
-            |event| matches!(event, Event::Error(message) if message == calls::CALL_LINKS_OFF)
+    /// A person's call the caller gives up on is filed as missed in their chat.
+    #[test]
+    fn a_call_the_caller_gives_up_on_is_filed_as_missed() {
+        use crate::calls::test_offers::{PEER, direct_offer, terminate};
+        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Ada").unwrap();
+        worker.call_signaling(&direct_offer(true));
+        assert_eq!(worker.phone_only_calls.len(), 1);
+        let mut end = direct_offer(true);
+        end.action = terminate(None);
+        worker.call_signaling(&end);
+        assert!(worker.phone_only_calls.is_empty());
+        let filed = worker.archive.call_log(10).unwrap();
+        assert_eq!(filed.len(), 1);
+        assert_eq!(filed[0].chat, PEER);
+        assert!(matches!(
+            filed[0].content,
+            Content::Call {
+                video: true,
+                group: false,
+                status: calls::CallOutcome::Missed,
+                ..
+            }
         ));
     }
 
+    /// A ring whose end never came is let go on the heartbeat, filed as missed.
+    #[test]
+    fn a_ring_whose_end_never_came_is_filed_as_missed() {
+        use crate::calls::test_offers::{PEER, direct_offer};
+        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Ada").unwrap();
+        worker.call_signaling(&direct_offer(false));
+        worker.let_lapsed_rings_go();
+        assert_eq!(worker.phone_only_calls.len(), 1, "still ringing");
+        worker.phone_only_calls[0].rang_ago(calls::RING_LIMIT + std::time::Duration::from_secs(1));
+        worker.let_lapsed_rings_go();
+        assert!(worker.phone_only_calls.is_empty());
+        let filed = worker.archive.call_log(10).unwrap();
+        assert_eq!(filed.len(), 1);
+        assert!(matches!(
+            filed[0].content,
+            Content::Call {
+                status: calls::CallOutcome::Missed,
+                ..
+            }
+        ));
+    }
     /// A call joined through a link is filed under the id kept for such calls, which no chat
     /// has, and reaches the Calls page without making a chat of it.
     #[test]
@@ -1722,15 +641,6 @@ mod tests {
         );
         assert!(!rings_in("1234567890@broadcast", true));
         assert!(!rings_in("1234567890@newsletter", true));
-    }
-
-    #[test]
-    fn only_a_one_to_one_chat_can_be_called() {
-        assert!(callable_chat("15551234567@s.whatsapp.net"));
-        assert!(callable_chat("123456789012345@lid"));
-        assert!(!callable_chat("12345-67890@g.us"));
-        assert!(!callable_chat("1234567890@broadcast"));
-        assert!(!callable_chat("1234567890@newsletter"));
     }
 
     #[test]
@@ -2016,46 +926,6 @@ mod tests {
         assert!(filed[0].from_me);
     }
 
-    /// A group call this device handled is filed with how many people were on it. One answered
-    /// here counts this account with the members the roster named; one that only rang, and one
-    /// cut off before it came up, count the members and not us.
-    #[tokio::test]
-    async fn a_group_call_entry_says_how_many_people_were_on_it() {
-        use crate::calls::test_offers::{CALL_ID, GROUP, group_offer, member};
-        use calls::CallOutcome as Status;
-        let _on = calls::override_group_calls(true);
-        for (outcome, expected) in [
-            (Some(Status::Answered), 2),
-            (None, 1),
-            (Some(Status::ConnectionLost), 1),
-        ] {
-            let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
-            worker.archive.ensure_chat(GROUP, "Book club").unwrap();
-            worker.me_lid = Some("200000000000009@lid".to_owned());
-            let incoming = group_offer(vec![
-                member("200000000000001", true),
-                member("200000000000002", false),
-                member("200000000000009", true),
-            ]);
-            worker.call_signaling(&incoming).await;
-            assert!(worker.call.is_some(), "the group's call rings here");
-            assert!(worker.call_resolved(CALL_ID, outcome));
-            let filed = worker.archive.call_log(10).unwrap();
-            assert_eq!(filed.len(), 1);
-            assert!(
-                matches!(
-                    filed[0].content,
-                    Content::Call {
-                        group: true,
-                        participants: Some(count),
-                        ..
-                    } if count == expected
-                ),
-                "{outcome:?}: the member on the roster, our own entry left out, and this account only when it answered: {:?}",
-                filed[0].content
-            );
-        }
-    }
 
     #[test]
     fn only_missed_call_notices_become_calls() {

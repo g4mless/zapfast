@@ -542,43 +542,6 @@ pub enum Command {
         samples: Vec<f32>,
         quoting: Option<crate::model::ReplyTarget>,
     },
-    /// Places a 1:1 call, or starts a call in a group for a group chat, offering video from the
-    /// first frame when asked.
-    ///
-    /// `generation` is the one the window already drew the call under, and `cancel` is set when
-    /// the reader hangs up before the offer has gone out, so the peer is never rung for it.
-    StartCall {
-        chat: ChatId,
-        video: bool,
-        generation: u64,
-        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    },
-    /// Joins a call link by its token, with video for a video call's link. `generation` and
-    /// `cancel` are what [`Command::StartCall`] carries.
-    JoinCallLink {
-        token: String,
-        video: bool,
-        generation: u64,
-        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    },
-    /// Answers the ringing incoming call with the real `<accept>`.
-    AnswerCall,
-    /// Declines the ringing incoming call with the real `<reject>`.
-    DeclineCall,
-    /// Ends the current call.
-    HangupCall,
-    /// Mutes or unmutes the current call's microphone through the engine.
-    SetCallMuted(bool),
-    /// Turns the current call's camera on or off.
-    SetCallCamera(bool),
-    /// Rebinds the current call's microphone; `None` is the system default.
-    SetCallMicrophone(Option<String>),
-    /// Rebinds the current call's speaker; `None` is the system default.
-    SetCallSpeaker(Option<String>),
-    /// Switches the current call's camera node.
-    SetCallCameraDevice(Option<String>),
-    /// Lists the microphones, speakers and cameras the call screen offers.
-    RefreshCallDevices,
     /// Reads the account's call entries for the Calls page.
     LoadCallLog,
     /// Sends a played receipt for a voice message.
@@ -1593,24 +1556,11 @@ pub enum Event {
         id: String,
         name: Option<String>,
     },
-    /// The current call changed state. The UI renders this and nothing else.
-    Call(Box<crate::calls::CallUpdate>),
-    /// A group call ZapFast cannot join while [`crate::calls::GROUP_CALLS_ENABLED`] is off:
-    /// ringing (`phase` is `Incoming`), so the window says who is calling and to answer on the
-    /// phone, or over, so that word is taken back. It never takes the call screen.
-    PhoneOnlyCall(Box<crate::calls::CallUpdate>),
-    /// The devices the call screen can offer.
-    CallDevices(Box<crate::calls::DeviceList>),
+    /// A call ringing on the phone, which ZapFast does not answer: ringing, so the window says
+    /// who is calling and to answer on the phone, or over, so that word is taken back.
+    PhoneOnlyCall(Box<crate::calls::PhoneCall>),
     /// The account's call entries, newest first, for the Calls page.
     CallLog(Vec<Message>),
-    /// One video frame for the call screen: our own preview, the peer's picture, or both.
-    CallVideo {
-        local: Option<Arc<egui::ColorImage>>,
-        remote: Option<Arc<egui::ColorImage>>,
-        /// Whose picture `remote` is on a group call, by chat id; `None` for the peer of a
-        /// one-to-one call.
-        from: Option<String>,
-    },
     /// Informational toast message.
     Info(String),
     /// A decoded image ready to be written to the clipboard on the interface thread.

@@ -313,26 +313,9 @@ pub fn respond(app: &mut App) {
                     }
                 }
             }
-            // The engine's answers to the call screen's own controls: the
-            // call as it now is, as the worker reports it.
-            Command::SetCallMuted(muted) => update_call(app, |call| call.muted = muted),
-            Command::SetCallCamera(on) => update_call(app, |call| call.camera_on = on),
-            Command::AnswerCall => update_call(app, |call| {
-                call.phase = crate::calls::CallPhase::Active;
-                call.started = Some(std::time::Instant::now());
-                call.remote_video = call.video;
-                call.camera_on = call.video;
-            }),
             Command::LoadCallLog => {
-                // The sample's history, with the calls made on this run.
+                // The sample's history.
                 let mut log = super::super::call_entries(crate::util::now());
-                log.extend(
-                    app.conversations
-                        .values()
-                        .flat_map(|conversation| &conversation.messages)
-                        .filter(|row| row.id.starts_with(super::calls::ENTRY))
-                        .cloned(),
-                );
                 log.sort_by_key(|row| std::cmp::Reverse(row.timestamp));
                 app.call_log = log;
                 app.call_log_loaded = true;
@@ -356,17 +339,6 @@ fn link_preview(url: &str) -> Option<crate::model::ComposedPreview> {
             },
             thumbnail: Some(super::super::stock::thumbnail(super::super::stock::SPOTIFAST)),
         })
-}
-
-/// Delivers the call on screen, changed by `change`, as the worker's next
-/// word on it.
-pub(super) fn update_call(app: &mut App, change: impl FnOnce(&mut crate::calls::CallUpdate)) {
-    let Some(mut call) = app.call.clone().filter(|call| call.phase.is_live()) else {
-        return;
-    };
-    change(&mut call);
-    app.backend
-        .deliver_demo_event(crate::backend::Event::Call(Box::new(call)));
 }
 
 /// Resolves an explicit quote source rather than assuming it belongs to the destination chat.

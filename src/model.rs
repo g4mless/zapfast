@@ -2573,13 +2573,6 @@ pub enum Dialog {
         chat: ChatId,
         member: ChatId,
     },
-    /// Asks before joining a call link, whose text or button may say
-    /// something else, since joining turns on the microphone (and the
-    /// camera for a video link).
-    ConfirmJoinCallLink {
-        token: String,
-        video: bool,
-    },
 }
 
 /// One recipient's receipts for one of our group messages.
@@ -2737,42 +2730,12 @@ pub enum Action {
     /// Steps forward again after a back step.
     NavigateForward,
     OpenChat(ChatId),
-    /// Starts a voice call with the chat: the person, or everyone in a group.
-    StartCall(ChatId),
-    /// Starts a video call with the chat: the person, or everyone in a group.
-    StartVideoCall(ChatId),
     /// Picks a call history row on the Calls page: its chat opens beside the
-    /// list at the call, with the chat's own call buttons in its header.
-    /// Carries the row's first call, which picks the row out.
+    /// list at the call. Carries the row's first call, which picks the row out.
     PickCall {
         chat: ChatId,
         message: String,
     },
-    /// Opens the new-call list over the Calls list, or closes it.
-    ShowNewCall(bool),
-    /// Answers the ringing incoming call.
-    AnswerCall,
-    /// Declines the ringing incoming call.
-    DeclineCall,
-    /// Ends the current call.
-    HangupCall,
-    /// Mutes or unmutes the current call's microphone.
-    SetCallMuted(bool),
-    /// Turns the current call's camera on or off.
-    SetCallCamera(bool),
-    /// Rebinds the current call's microphone; `None` is the system default.
-    SetCallMicrophone(Option<String>),
-    /// Rebinds the current call's speaker; `None` is the system default.
-    SetCallSpeaker(Option<String>),
-    /// Switches the current call's camera node.
-    SetCallCameraDevice(Option<String>),
-    /// Steps away from the full call screen without ending the call.
-    LeaveCallSurface,
-    /// Opens the full call screen again.
-    ReturnToCall,
-    /// Takes the call surface full screen, or leaves full screen again. The window moves; the call
-    /// does not.
-    ToggleCallFullscreen,
     /// Creates and opens a chat for a contact without one.
     StartChat {
         id: ChatId,
@@ -2992,11 +2955,6 @@ pub enum Action {
         files: Vec<(PathBuf, String)>,
     },
     OpenUrl(String),
-    /// Joins a call link once its confirmation is accepted.
-    JoinCallLink {
-        token: String,
-        video: bool,
-    },
     CopyText(String),
     CopyImage(PathBuf),
     /// Closes the toast at this index. Only errors wait to be dismissed.

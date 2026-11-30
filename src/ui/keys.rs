@@ -152,8 +152,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             && app.picker.is_none()
             && app.reaction_target.is_none()
             && app.recording.is_none()
-            // The call screen covers the chats.
-            && (app.call.is_none() || app.call_surface_hidden)
             && messages_key_free
         {
             key(
@@ -213,7 +211,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         && !app.show_update
         && app.picker.is_none()
         && app.reaction_target.is_none()
-        && (app.call.is_none() || app.call_surface_hidden)
         && !menu_open
         && let Some(chat) = app.open_chat.clone()
         && ctx.memory(|memory| memory.has_focus(crate::ui::conversation::messages_list_id(&chat)))
@@ -229,8 +226,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         && app.reaction_target.is_none()
         && app.recording.is_none()
         && !menu_open
-        // The call screen covers the chats.
-        && (app.call.is_none() || app.call_surface_hidden)
         && let Some((chat, id)) = focused_message(app, ctx)
     {
         let taken = message_keys(app, ctx, &chat, &id);
@@ -303,14 +298,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::CancelEdit);
         } else if app.reply_to.is_some() {
             actions.push(Action::CancelReply);
-        } else if app.call_fullscreen {
-            // The window shrinks back first, and only then does the next Escape put the surface
-            // aside. Neither one ends the call; only the hang-up button does that.
-            actions.push(Action::ToggleCallFullscreen);
-        } else if app.call_surface_open() {
-            // The same move the surface's own button makes: the call keeps running, and the bar at
-            // the bottom of the chat offers the way back.
-            actions.push(Action::LeaveCallSurface);
         } else if app.info_visible() && app.group_name_edit.is_some() {
             // Cancels the group rename and keeps the panel open.
             actions.push(Action::CloseGroupName);
@@ -334,8 +321,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::Open(Page::Settings));
         } else if app.page == Page::Settings && !app.settings_search.is_empty() {
             actions.push(Action::SearchSettings(String::new()));
-        } else if app.page == Page::Calls && app.new_call {
-            actions.push(Action::ShowNewCall(false));
         } else if app.page == Page::Calls && super::narrow(ctx) && app.call_picked() {
             // A narrow window shows the picked call's chat over the history:
             // Escape goes back to it, as the chat's Back does.
@@ -1313,38 +1298,6 @@ mod tests {
         );
     }
 
-    /// The call screen covers the chats: the message keys leave the list
-    /// behind it alone, and come back once the screen is put aside.
-    #[test]
-    fn the_call_screen_holds_the_message_keys() {
-        let (_root, mut app, chat, ctx) = focused_list();
-        app.call = Some(crate::calls::CallUpdate {
-            generation: 1,
-            chat: chat.clone(),
-            direction: crate::model::CallDirection::Outgoing,
-            video: false,
-            phase: crate::calls::CallPhase::Active,
-            started: Some(std::time::Instant::now()),
-            muted: false,
-            camera_on: false,
-            remote_video: false,
-            video_requested: false,
-            outcome: None,
-            peer_audio: None,
-            lost_devices: Vec::new(),
-            microphone: None,
-            speaker: None,
-            camera: None,
-            group: None,
-        });
-        assert_eq!(press_in_list(&mut app, &ctx, &chat, Key::R), []);
-        app.call_surface_hidden = true;
-        assert_eq!(
-            press_in_list(&mut app, &ctx, &chat, Key::R),
-            [Action::Reply("two".into()), Action::FocusComposer]
-        );
-    }
-
     /// One frame with the message list of `chat` focused, `events` in it and
     /// `modifiers` held: the actions it queued, and what it said.
     fn in_list_with(
@@ -1482,9 +1435,8 @@ mod tests {
         assert!(app.dialog.is_none());
     }
 
-    /// Shift+Delete waits during a selection and under the call screen, as
-    /// the other message keys do, and while the message field has focus it
-    /// is the field's.
+    /// Shift+Delete waits during a selection, as the other message keys do,
+    /// and while the message field has focus it is the field's.
     #[test]
     fn shift_delete_waits_as_the_other_message_keys_do() {
         let (_root, mut app, chat, ctx) = focused_list();
@@ -1499,35 +1451,6 @@ mod tests {
         );
         assert_eq!((actions, spoken.as_str()), (Vec::new(), ""), "selecting");
         app.selection = None;
-        app.call_surface_hidden = false;
-        app.call = Some(crate::calls::CallUpdate {
-            generation: 1,
-            chat: chat.clone(),
-            direction: crate::model::CallDirection::Outgoing,
-            video: false,
-            phase: crate::calls::CallPhase::Active,
-            started: Some(std::time::Instant::now()),
-            muted: false,
-            camera_on: false,
-            remote_video: false,
-            video_requested: false,
-            outcome: None,
-            peer_audio: None,
-            lost_devices: Vec::new(),
-            microphone: None,
-            speaker: None,
-            camera: None,
-            group: None,
-        });
-        let (actions, spoken) = in_list_with(
-            &mut app,
-            &ctx,
-            &chat,
-            Modifiers::SHIFT,
-            vec![shift_delete()],
-        );
-        assert_eq!((actions, spoken.as_str()), (Vec::new(), ""), "call screen");
-        app.call = None;
         // Focus on the message field, not the list: no message is current.
         app.actions.clear();
         let mut output = ctx.run_ui(
@@ -1625,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_the_new_call_list_then_returns_to_the_chats() {
+    fn escape_leaves_the_calls_page_with_its_picked_chat_open() {
         let root = tempfile::tempdir().unwrap();
         let mut app = App::headless(
             crate::paths::AppDirs::under(root.path()),
@@ -1633,87 +1556,14 @@ mod tests {
         )
         .0;
         app.page = Page::Calls;
-        app.new_call = true;
         app.open_chat = Some("ada@s.whatsapp.net".into());
         app.picked_call = Some(("ada@s.whatsapp.net".into(), "call-1".into()));
-        let ctx = egui::Context::default();
-        escape(&mut app, &ctx);
-        assert!(matches!(
-            app.actions.as_slice(),
-            [Action::ShowNewCall(false)]
-        ));
-        app.actions.clear();
-        app.new_call = false;
         // Beside the history, the picked chat stays open on the way out.
-        escape(&mut app, &ctx);
+        escape(&mut app, &egui::Context::default());
         assert!(matches!(
             app.actions.as_slice(),
             [Action::Open(Page::Chats)]
         ));
-    }
-
-    /// Escape leaves the call screen rather than the call.
-    ///
-    /// The window shrinks back first and only the next Escape puts the surface aside, and neither
-    /// one hangs up: a call the reader stepped away from is still running behind the bar. This is
-    /// the rule the whole call surface turns on, so it is checked through the real key handler
-    /// rather than only through the actions it pushes.
-    #[test]
-    fn escape_leaves_the_call_screen_without_ending_the_call() {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = App::headless(
-            crate::paths::AppDirs::under(root.path()),
-            crate::settings::Settings::default(),
-        )
-        .0;
-        app.call = Some(crate::calls::CallUpdate {
-            generation: 1,
-            chat: "1@s.whatsapp.net".to_owned(),
-            direction: crate::model::CallDirection::Outgoing,
-            video: false,
-            phase: crate::calls::CallPhase::Active,
-            started: Some(std::time::Instant::now()),
-            muted: false,
-            camera_on: false,
-            remote_video: false,
-            video_requested: false,
-            outcome: None,
-            peer_audio: None,
-            lost_devices: Vec::new(),
-            microphone: None,
-            speaker: None,
-            camera: None,
-            group: None,
-        });
-        app.call_fullscreen = true;
-        let ctx = egui::Context::default();
-        escape(&mut app, &ctx);
-        assert!(
-            matches!(app.actions.as_slice(), [Action::ToggleCallFullscreen]),
-            "the window shrinks back first: {:?}",
-            app.actions
-        );
-        app.actions.clear();
-        // The window is back at its normal size, which is what that action does, so the next
-        // Escape reaches the surface rather than the full-screen state.
-        app.call_fullscreen = false;
-        escape(&mut app, &ctx);
-        assert!(
-            matches!(app.actions.as_slice(), [Action::LeaveCallSurface]),
-            "and only then does the surface step aside: {:?}",
-            app.actions
-        );
-        assert!(
-            !app.actions
-                .iter()
-                .any(|action| matches!(action, Action::HangupCall)),
-            "neither Escape hangs up"
-        );
-        assert_eq!(
-            app.call.as_ref().map(|call| call.phase),
-            Some(crate::calls::CallPhase::Active),
-            "Escape never ends the call"
-        );
     }
 
     /// Copy is for a picture. The header leaves the action out while a clip is
@@ -2676,33 +2526,6 @@ mod tests {
         } else {
             Modifiers::ALT
         };
-        assert!(!press(&mut app, &ctx, Key::Num2, modifiers));
-        assert_eq!(app.actions, [Action::FocusMessages]);
-        // The call screen covers the list, so the shortcut leaves it be.
-        app.actions.clear();
-        app.call = Some(crate::calls::CallUpdate {
-            generation: 1,
-            chat: ids[0].clone(),
-            direction: crate::model::CallDirection::Outgoing,
-            video: false,
-            phase: crate::calls::CallPhase::Active,
-            started: Some(std::time::Instant::now()),
-            muted: false,
-            camera_on: false,
-            remote_video: false,
-            video_requested: false,
-            outcome: None,
-            peer_audio: None,
-            lost_devices: Vec::new(),
-            microphone: None,
-            speaker: None,
-            camera: None,
-            group: None,
-        });
-        press(&mut app, &ctx, Key::Num2, modifiers);
-        assert!(app.actions.is_empty(), "{:?}", app.actions);
-        // Stepped away from the call, the chats are back, and so is the key.
-        app.call_surface_hidden = true;
         assert!(!press(&mut app, &ctx, Key::Num2, modifiers));
         assert_eq!(app.actions, [Action::FocusMessages]);
     }

@@ -47,16 +47,6 @@ pub const REVOKE_WINDOW: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 /// input clock (`InputState::time`), not on the wall clock, so a slow frame
 /// is not taken for a pause and tests can run it at their pace.
 const SCROLL_GESTURE_GAP: f64 = 0.15;
-/// How long a finished call's outcome stays on screen before the surface goes away, about what
-/// WhatsApp's own clients show "Call ended" for. A call the reader hung up or declined here goes at
-/// once instead: they know how it ended.
-const CALL_FAREWELL: Duration = Duration::from_millis(1500);
-
-/// A video call's picture on the GPU, and the frame it was last filled from.
-pub struct CallTexture {
-    pub texture: egui::TextureHandle,
-    pub frame: std::sync::Arc<egui::ColorImage>,
-}
 
 /// A pane that scrolls on its own, which a scroll gesture stays with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -862,58 +852,6 @@ pub struct App {
     /// A notification went out this frame: highlight the taskbar entry of a
     /// window that is open but not focused.
     wants_attention: bool,
-    /// The live call, or the outcome of the one that just ended. One call at
-    /// a time across every account: there is one microphone.
-    pub call: Option<crate::calls::CallUpdate>,
-    /// The account the call is on, which need not be the one on screen.
-    pub call_account: Option<AccountId>,
-    /// When a finished call's surface should disappear.
-    call_surface_until: Option<Instant>,
-    /// The microphones and speakers the call screen offers.
-    pub call_devices: crate::calls::DeviceList,
-    /// Whether the call screen shows its device pickers.
-    pub call_devices_open: bool,
-    /// Whether the full call screen is put aside so a chat can be read while
-    /// the call runs. The call itself is untouched; a bar offers the way back.
-    pub call_surface_hidden: bool,
-    /// Whether the call surface has taken the whole screen. A window state:
-    /// leaving it never touches the call, and a call that ends puts the
-    /// window back itself.
-    pub call_fullscreen: bool,
-    /// The incoming call the desktop was told about, so its notification can
-    /// be taken back once it is answered or given up.
-    call_notified: Option<u64>,
-    /// The incoming call (by generation) whose notification may sound, so
-    /// its ringtone plays: notifications on, a sound chosen, and a chat that
-    /// is not muted, archived or locked.
-    call_rings: Option<u64>,
-    /// The incoming call (by generation) whose Accept was clicked. Answering
-    /// takes seconds, and the call keeps ringing on screen until it is up, so
-    /// Accept stays disabled meanwhile and a second click is not sent.
-    call_answering: Option<u64>,
-    /// The ringback and ringtone, played on the default output in the real
-    /// app and only tracked in tests and demos.
-    call_tones: crate::call_tones::Tones,
-    /// The call the reader hung up or declined here: it left the screen at
-    /// once, and the worker's last updates about it are not drawn again.
-    call_dismissed: Option<u64>,
-    /// Set when the reader hangs up a call still being placed, so the worker
-    /// does not send its offer.
-    call_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// When the call on screen was placed here, while the worker has not
-    /// said anything about it yet.
-    call_placed: Option<Instant>,
-    /// The newest camera preview and peer picture of a video call.
-    pub call_local_frame: Option<std::sync::Arc<egui::ColorImage>>,
-    pub call_remote_frame: Option<std::sync::Arc<egui::ColorImage>>,
-    /// The textures those pictures are drawn through, updated in place rather
-    /// than made afresh for every frame.
-    pub call_local_texture: Option<CallTexture>,
-    pub call_remote_texture: Option<CallTexture>,
-    /// The newest picture of each group member whose video is arriving, by chat id, and the
-    /// texture each is drawn through.
-    pub call_member_frames: HashMap<String, std::sync::Arc<egui::ColorImage>>,
-    pub call_member_textures: HashMap<String, CallTexture>,
     /// Whether ZapFast starts at login, when this installation supports it.
     pub start_with_system: Option<bool>,
     /// The read or change of the login item running on its thread.
@@ -1441,7 +1379,6 @@ impl App {
             .min(accounts.len() - 1);
         let mut app = Self::with_accounts(dirs, settings, roster, accounts, active, waker.clone());
         app.pauses_media = true;
-        app.call_tones = crate::call_tones::Tones::new(true);
         app.badge = Some(crate::notify::Badge::new(fastframe_desktop::desktop_entry(
             "zapfast",
         )));
@@ -1767,26 +1704,6 @@ impl App {
             quit_requested: false,
             window_focused: false,
             wants_attention: false,
-            call: None,
-            call_account: None,
-            call_surface_until: None,
-            call_devices: crate::calls::DeviceList::default(),
-            call_devices_open: false,
-            call_surface_hidden: false,
-            call_fullscreen: false,
-            call_notified: None,
-            call_rings: None,
-            call_answering: None,
-            call_tones: Default::default(),
-            call_dismissed: None,
-            call_cancel: None,
-            call_placed: None,
-            call_local_frame: None,
-            call_remote_frame: None,
-            call_local_texture: None,
-            call_remote_texture: None,
-            call_member_frames: HashMap::new(),
-            call_member_textures: HashMap::new(),
             start_with_system: None,
             login_item: Default::default(),
             waker,
@@ -2154,9 +2071,6 @@ impl App {
             self.clear_account_ui();
         }
         self.accounts[index].backend.shutdown();
-        // The backend ends its call on the way out; the surface goes with it.
-        let removed = self.accounts[index].id.clone();
-        self.forget_call_of(&removed);
         let dirs = self.accounts[index].dirs.clone();
         // The key outlives the archive only by mistake: forget it once the
         // archive is gone, never before.
@@ -2210,9 +2124,6 @@ impl App {
         self.window_focused = false;
         self.hide_intent = false;
         self.wants_show = false;
-        // The window is gone with the full screen it was in; a new one starts
-        // at its normal size.
-        self.call_fullscreen = false;
         // Wayland's clipboard belongs to the client that made the selection,
         // and this one stops answering for it with its window: eframe keeps
         // the event loop for the next window without dispatching it, so other
@@ -2523,9 +2434,8 @@ impl App {
                     chat: target.chat,
                     message,
                 }),
-                // A call's notification brings the window up, where the call
-                // is waiting.
-                None => self.actions.push(Action::ReturnToCall),
+                // A call's notification opens the chat it rang in.
+                None => self.actions.push(Action::OpenChat(target.chat)),
             }
             self.actions.push(Action::ShowWindow);
         }
@@ -2705,9 +2615,6 @@ impl App {
     pub fn attach(&mut self, ctx: &egui::Context) {
         // Texture handles belong to the window's egui context. Keep the
         // underlying pictures and recreate handles for the new window.
-        self.call_local_texture = None;
-        self.call_remote_texture = None;
-        self.call_member_textures.clear();
         self.picture_texture = None;
         for staged in self.pending.iter_mut().chain(
             self.accounts
@@ -3813,14 +3720,7 @@ impl App {
                 }
             }
             Event::LinkPreview { url, preview } => self.link_preview_arrived(url, preview),
-            Event::Call(update) => self.handle_call_update(*update),
-            Event::PhoneOnlyCall(update) => self.handle_phone_only_call(*update),
-            Event::CallDevices(devices) => self.call_devices = *devices,
-            Event::CallVideo {
-                local,
-                remote,
-                from,
-            } => self.handle_call_video(local, remote, from),
+            Event::PhoneOnlyCall(call) => self.handle_phone_only_call(*call),
             Event::CallLog(entries) => {
                 self.call_log = entries;
                 self.call_log_loaded = true;
@@ -4966,16 +4866,6 @@ impl App {
                         "This chat already has three pinned messages",
                     )
                     .into_owned(),
-                    crate::calls::GROUP_CALLS_NOT_ENABLED => crate::i18n::gettext(
-                        self.locale,
-                        "WhatsApp hasn't turned on group calls from a computer for your account yet. Ask someone in the group to call it, and answer here.",
-                    )
-                    .into_owned(),
-                    crate::calls::CALL_LINKS_OFF => crate::i18n::gettext(
-                        self.locale,
-                        "ZapFast can't join group calls yet: open the link on your phone.",
-                    )
-                    .into_owned(),
                     "Connect to WhatsApp to change disappearing messages." => {
                         crate::i18n::gettext(
                             self.locale,
@@ -5327,8 +5217,6 @@ impl App {
         {
             self.hide_locked_chat(&id);
         }
-        // A live call in a locked chat goes back behind the bar.
-        self.hide_private_call();
         self.drop_locked_panel();
     }
 
@@ -6997,7 +6885,6 @@ impl App {
 
     fn tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        self.tick_call(ctx);
         if self.composing
             && let Some(last) = self.last_keystroke
             && now.duration_since(last) > COMPOSING_TIMEOUT
@@ -7382,9 +7269,6 @@ impl App {
             }
             return;
         }
-        let Some(action) = self.apply_call_action(action, ctx) else {
-            return;
-        };
         let reply_send = match &action {
             Action::SendText { chat, quoting, .. } | Action::SendLocation { chat, quoting, .. } => {
                 Some((chat.as_str(), quoting.as_ref()))
@@ -7464,11 +7348,10 @@ impl App {
                     self.backend.send(Command::LoadStorageStats { token });
                 }
                 // The Calls page reads the account's calls as it opens, and
-                // opens on the call history rather than the new-call list.
+                // opens on the call history rather than the last picked chat.
                 if page == Page::Calls {
                     self.backend.send(Command::LoadCallLog);
                     if self.page != Page::Calls {
-                        self.new_call = false;
                         self.picked_call = None;
                     }
                     // The rail's destinations take turns: Calls replaces the
@@ -7519,22 +7402,7 @@ impl App {
                     None => self.open_chat(id),
                 }
             }
-            // Applied by `apply_call_action` before anything else.
-            Action::StartCall(_)
-            | Action::AnswerCall
-            | Action::DeclineCall
-            | Action::HangupCall
-            | Action::StartVideoCall(_)
-            | Action::SetCallMuted(_)
-            | Action::SetCallCamera(_)
-            | Action::SetCallMicrophone(_)
-            | Action::SetCallSpeaker(_)
-            | Action::SetCallCameraDevice(_)
-            | Action::LeaveCallSurface
-            | Action::ReturnToCall
-            | Action::ToggleCallFullscreen => {}
             Action::PickCall { chat, message } => {
-                self.new_call = false;
                 self.picked_call = Some((chat.clone(), message.clone()));
                 if self.chat(&chat).is_some() {
                     self.apply(Action::OpenMessage { chat, message }, ctx);
@@ -7550,10 +7418,6 @@ impl App {
                         ctx,
                     );
                 }
-            }
-            Action::ShowNewCall(open) => {
-                self.new_call = open;
-                self.new_call_search.clear();
             }
             Action::NavigateBack => self.navigate_back(ctx),
             Action::NavigateForward => self.navigate_forward(ctx),
@@ -8086,15 +7950,11 @@ impl App {
                 }
             }
             Action::OpenUrl(url) => {
-                if let Some((token, video)) = crate::safety::call_link(&url) {
-                    if crate::calls::group_calls_enabled() {
-                        self.dialog = Some(Dialog::ConfirmJoinCallLink { token, video });
-                    } else {
-                        self.toast(crate::i18n::gettext(
-                            self.locale,
-                            "ZapFast can't join group calls yet: open the link on your phone.",
-                        ));
-                    }
+                if crate::safety::call_link(&url).is_some() {
+                    self.toast(crate::i18n::gettext(
+                        self.locale,
+                        "ZapFast doesn't take calls: open the link on your phone.",
+                    ));
                 } else if let Some(code) = crate::safety::group_invite_code(&url) {
                     self.invite = Some(crate::model::GroupInvite {
                         code: code.clone(),
@@ -8107,16 +7967,6 @@ impl App {
                 } else {
                     self.toast_error("This link type cannot be opened from ZapFast");
                 }
-            }
-            Action::JoinCallLink { token, video } => {
-                let asked = Dialog::ConfirmJoinCallLink {
-                    token: token.clone(),
-                    video,
-                };
-                if self.dialog.as_ref() == Some(&asked) {
-                    self.dialog = None;
-                }
-                self.join_call_link(token, video);
             }
             Action::CopyText(text) => {
                 ctx.copy_text(text);
@@ -10833,7 +10683,6 @@ impl App {
             .is_some_and(|(_, _, since)| since.elapsed() < VOICE_FETCH_HOLD);
         self.settings.pause_other_media
             && (self.recording.is_some()
-                || self.call_live()
                 || self.player.is_playing()
                 || fetching_next
                 || self.video.is_active() && !self.video.muted())
@@ -11922,7 +11771,6 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
-        self.call_tones.set(None);
         self.save_state();
         self.flush_open_draft();
         self.recording = None;
@@ -12471,7 +12319,6 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
 }
 
 mod calls;
-pub use calls::CallPerson;
 
 /// The character ranges of `text` to wrap in `format`'s markers for a
 /// selection. Markup does not close a marker after a space and reads one line
@@ -13340,8 +13187,6 @@ mod tests {
             },
             &ctx,
         );
-        app.apply(Action::ShowNewCall(true), &ctx);
-        assert!(app.new_call);
         app.apply(Action::SwitchAccount(AccountId::parse("2").unwrap()), &ctx);
         assert_eq!(app.page, Page::Calls);
         assert!(
@@ -13349,13 +13194,12 @@ mod tests {
                 .any(|command| matches!(command, Command::LoadCallLog)),
             "the second account reads its own calls"
         );
-        assert!(!app.new_call && app.picked_call.is_none());
-        assert!(app.accounts[0].new_call && app.accounts[0].picked_call.is_some());
+        assert!(app.picked_call.is_none());
+        assert!(app.accounts[0].picked_call.is_some());
         // Coming back to the tab from elsewhere starts at the history.
         app.apply(Action::SwitchAccount(AccountId::parse("1").unwrap()), &ctx);
         app.apply(Action::Open(Page::Chats), &ctx);
         app.apply(Action::Open(Page::Calls), &ctx);
-        assert!(!app.new_call);
         assert!(
             app.picked_call.is_none(),
             "a narrow window opens the tab on its history, not the last picked chat"
@@ -18489,42 +18333,6 @@ mod tests {
         app.palette = crate::theme::Palette::messages();
         app.match_window_transparency(&ctx, false);
         assert!(!app.reopen, "a hidden window needs no replacement");
-    }
-
-    #[test]
-    fn attaching_a_new_window_releases_call_textures_but_keeps_frames() {
-        let mut app = app();
-        let old_ctx = egui::Context::default();
-        let image = std::sync::Arc::new(egui::ColorImage::example());
-        app.call_local_frame = Some(image.clone());
-        app.call_local_texture = Some(CallTexture {
-            texture: old_ctx.load_texture("old-call", image.clone(), egui::TextureOptions::LINEAR),
-            frame: image.clone(),
-        });
-        app.call_member_frames
-            .insert("member".into(), image.clone());
-        app.call_member_textures.insert(
-            "member".into(),
-            CallTexture {
-                texture: old_ctx.load_texture(
-                    "old-member",
-                    image.clone(),
-                    egui::TextureOptions::LINEAR,
-                ),
-                frame: image.clone(),
-            },
-        );
-        app.attach(&egui::Context::default());
-        assert!(app.call_local_texture.is_none());
-        assert!(app.call_member_textures.is_empty());
-        assert!(std::sync::Arc::ptr_eq(
-            app.call_local_frame.as_ref().unwrap(),
-            &image
-        ));
-        assert!(std::sync::Arc::ptr_eq(
-            &app.call_member_frames["member"],
-            &image
-        ));
     }
 
     #[test]

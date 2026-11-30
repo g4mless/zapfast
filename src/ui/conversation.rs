@@ -470,29 +470,14 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 ui.add_space(room.left);
                 let picture = app.avatar(&chat.id);
                 let (subtitle, color) = subtitle(app, chat);
-                let call_here = app.call_live_here(&chat.id);
-                // More and Search, and Back in a narrow window, and the call
-                // buttons in a person's or a group's chat, each on its own
-                // glass with room around it on a vibrant window.
-                let call_buttons = if callable(chat, app.me.as_deref())
-                    && (call_here || !app.blocklist.contains(&chat.id))
-                {
-                    if call_here { 1.0 } else { 2.0 }
-                } else {
-                    0.0
-                };
+                // More and Search, and Back in a narrow window, each on its
+                // own glass with room around it on a vibrant window.
                 let extra = room.right + caption_gap(room.right);
-                let buttons = if narrow { 3.0 } else { 2.0 } + call_buttons;
+                let buttons = if narrow { 3.0 } else { 2.0 };
                 // In a narrow pane, or on vibrant glass, which takes more room,
-                // Search and the call buttons go into More rather than push
-                // the name under them.
-                let folded = !header_fits(ui.available_width(), buttons, extra, palette.vibrant())
-                    && !call_here;
-                let (buttons, call_buttons) = if folded {
-                    (buttons - call_buttons - 1.0, 0.0)
-                } else {
-                    (buttons, call_buttons)
-                };
+                // Search goes into More rather than push the name under it.
+                let folded = !header_fits(ui.available_width(), buttons, extra, palette.vibrant());
+                let buttons = if folded { buttons - 1.0 } else { buttons };
                 let right_controls = controls_width(buttons, palette.vibrant()) + extra;
                 // On a vibrant window the name and the buttons sit on glass
                 // pills, drawn beneath them once they are measured.
@@ -689,14 +674,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     let copy_number_label = crate::i18n::gettext(app.locale, "Copy number");
                     let close_label = crate::i18n::gettext(app.locale, "Close chat");
                     let search_label = crate::i18n::gettext(app.locale, "Search messages");
-                    let voice_call_label = crate::i18n::gettext(app.locale, "Voice call");
-                    let video_call_label = crate::i18n::gettext(app.locale, "Video call");
                     let width = widgets::menu_width(
                         ui,
                         &[
                             search_label.as_ref(),
-                            voice_call_label.as_ref(),
-                            video_call_label.as_ref(),
                             info_label.as_ref(),
                             select_messages_label.as_ref(),
                             pin_label.as_ref(),
@@ -731,24 +712,6 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                     } else {
                                         Action::OpenChatSearch
                                     });
-                                }
-                                if callable(chat, app.me.as_deref()) {
-                                    if widgets::menu_item(
-                                        ui,
-                                        &palette,
-                                        Some(Icon::Phone),
-                                        voice_call_label.as_ref(),
-                                    ) {
-                                        app.actions.push(Action::StartCall(chat.id.clone()));
-                                    }
-                                    if widgets::menu_item(
-                                        ui,
-                                        &palette,
-                                        Some(Icon::Video),
-                                        video_call_label.as_ref(),
-                                    ) {
-                                        app.actions.push(Action::StartVideoCall(chat.id.clone()));
-                                    }
                                 }
                                 widgets::menu_separator(ui, &palette);
                             }
@@ -842,70 +805,6 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 app.actions.push(Action::CloseChat);
                             }
                         });
-                    // A person's chat calls them and a group's starts a call
-                    // in the group; a channel, a broadcast list and the chat
-                    // with ourselves have no call button. While this chat has
-                    // the call, the button ends it.
-                    if call_buttons > 0.0 {
-                        let (call_tooltip, call_icon, call_fill, call) = if call_here {
-                            (
-                                crate::i18n::gettext(app.locale, "Hang up").into_owned(),
-                                Icon::PhoneOff,
-                                palette.danger,
-                                Action::HangupCall,
-                            )
-                        } else {
-                            (
-                                crate::i18n::gettext(app.locale, "Voice call").into_owned(),
-                                Icon::Phone,
-                                palette.secondary,
-                                Action::StartCall(chat.id.clone()),
-                            )
-                        };
-                        // On a vibrant window each sits on its own glass, as
-                        // Search and More do.
-                        if palette.vibrant() {
-                            ui.add_space(BUTTON_GAP);
-                        }
-                        let call_glass = ui.painter().add(egui::Shape::Noop);
-                        let call_button = theme::icon_button(
-                            ui,
-                            call_icon,
-                            18.0,
-                            call_fill,
-                            palette.text,
-                            &call_tooltip,
-                        );
-                        if palette.vibrant() {
-                            ui.painter()
-                                .set(call_glass, glass_button(&palette, call_button.rect));
-                        }
-                        if call_button.clicked() {
-                            app.actions.push(call);
-                        }
-                        if !call_here {
-                            let tip = crate::i18n::gettext(app.locale, "Video call");
-                            if palette.vibrant() {
-                                ui.add_space(BUTTON_GAP);
-                            }
-                            let video_glass = ui.painter().add(egui::Shape::Noop);
-                            let video = theme::icon_button(
-                                ui,
-                                Icon::Video,
-                                18.0,
-                                palette.secondary,
-                                palette.text,
-                                &tip,
-                            );
-                            if palette.vibrant() {
-                                ui.painter()
-                                    .set(video_glass, glass_button(&palette, video.rect));
-                            }
-                            if video.clicked() {
-                                app.actions.push(Action::StartVideoCall(chat.id.clone()));
-                            }
-                        }
-                    }
                     let searching = app.chat_search_open;
                     if !folded {
                         let tip = format!(
@@ -5467,89 +5366,37 @@ pub fn edge_scroll(pointer: f32, top: f32, bottom: f32) -> f32 {
     }
 }
 
-/// Whether a chat's header offers to call it: a person's chat calls them, a
-/// group's starts a call in the group while group calls are on
-/// (`calls::GROUP_CALLS_ENABLED`). Never the chat with ourselves, a channel or
-/// a broadcast list.
-pub(crate) fn callable(chat: &crate::model::Chat, me: Option<&str>) -> bool {
-    match chat.kind {
-        crate::model::ChatKind::Direct => me != Some(chat.id.as_str()),
-        crate::model::ChatKind::Group => crate::calls::group_calls_enabled(),
-        _ => false,
-    }
-}
-
-/// A call's menu: calling back, in a chat that can take a call. A group's
-/// call is called back in its group while group calls are on; a call among
-/// several people with no group behind it cannot be started here.
-fn call_menu(
-    ui: &mut egui::Ui,
-    view: &View<'_>,
-    message: &str,
-    group: bool,
-    actions: &mut Vec<Action>,
-) {
+/// A call's menu: ZapFast places no calls, so its one row, unavailable, says
+/// where they happen.
+fn call_menu(ui: &mut egui::Ui, view: &View<'_>, message: &str) {
     let palette = view.palette;
     let chat = &view.chat.id;
-    let back = match view.chat.kind {
-        crate::model::ChatKind::Group => crate::calls::group_calls_enabled(),
-        crate::model::ChatKind::Direct => !group,
-        _ => false,
-    };
-    if !back {
-        let label = crate::i18n::gettext(view.locale, "Group calls happen on the phone");
-        let keys_menu = ui
-            .ctx()
-            .data(|data| data.get_temp::<bool>(keys_menu_id(ui.layer_id().id)))
-            .unwrap_or(false);
-        if keys_menu {
-            // Opened from the keys, the menu's one row takes focus, unavailable,
-            // so the reader hears why there is nothing to choose.
-            let row = widgets::menu_item_focusable(
-                ui,
-                &palette,
-                Some(Icon::Phone),
-                &label,
-                &label,
-                false,
-                true,
-            );
-            if !ui.is_sizing_pass() {
-                ui.ctx().data_mut(|data| {
-                    data.insert_temp(menu_first_item_id(chat, message), Some(row.id));
-                });
-            }
-        } else {
-            ui.add_enabled_ui(false, |ui| {
-                widgets::menu_item(ui, &palette, Some(Icon::Phone), &label);
+    let label = crate::i18n::gettext(view.locale, "Calls happen on your phone");
+    let keys_menu = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(keys_menu_id(ui.layer_id().id)))
+        .unwrap_or(false);
+    if keys_menu {
+        // Opened from the keys, the menu's one row takes focus, unavailable,
+        // so the reader hears why there is nothing to choose.
+        let row = widgets::menu_item_focusable(
+            ui,
+            &palette,
+            Some(Icon::Phone),
+            &label,
+            &label,
+            false,
+            true,
+        );
+        if !ui.is_sizing_pass() {
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(menu_first_item_id(chat, message), Some(row.id));
             });
         }
-        return;
-    }
-    let voice = widgets::menu_item_response(
-        ui,
-        &palette,
-        Some(Icon::Phone),
-        &crate::i18n::gettext(view.locale, "Voice call"),
-        true,
-    );
-    // The item a menu opened from the keyboard focuses, as the message
-    // menu's Reply; only a pass that draws the menu names it.
-    if !ui.is_sizing_pass() {
-        ui.ctx().data_mut(|data| {
-            data.insert_temp(menu_first_item_id(chat, message), Some(voice.id));
+    } else {
+        ui.add_enabled_ui(false, |ui| {
+            widgets::menu_item(ui, &palette, Some(Icon::Phone), &label);
         });
-    }
-    if voice.clicked() {
-        actions.push(Action::StartCall(chat.clone()));
-    }
-    if widgets::menu_item(
-        ui,
-        &palette,
-        Some(Icon::Video),
-        &crate::i18n::gettext(view.locale, "Video call"),
-    ) {
-        actions.push(Action::StartVideoCall(chat.clone()));
     }
 }
 
@@ -7529,8 +7376,8 @@ fn context_menu(
 ) {
     let palette = view.palette;
     let chat = &view.chat.id;
-    if let Content::Call { group, .. } = message.content {
-        call_menu(ui, view, &message.id, group, actions);
+    if let Content::Call { .. } = message.content {
+        call_menu(ui, view, &message.id);
         return;
     }
     let mine = own_reaction(message);

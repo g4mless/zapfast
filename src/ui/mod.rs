@@ -3,7 +3,6 @@
 pub mod accounts;
 mod attachment_preview;
 mod blocking;
-pub mod call;
 #[cfg(windows)]
 pub(crate) mod caption;
 pub mod calls;
@@ -77,8 +76,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && app.selection.is_none()
         // The day filter keeps egui's own order among its days.
         && !app.chat_search_calendar
-        // The call screen covers the chats.
-        && (app.call.is_none() || app.call_surface_hidden)
         // A name typed in the info panel keeps Tab between its fields.
         && !(app.info_visible()
             && (app.contact_edit.is_some()
@@ -109,8 +106,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         NarrowView::Detail
     });
     let slide = narrow_slide(ctx, view);
-    // A call the reader stepped away from keeps a strip along the bottom.
-    call::strip(app, ui);
     match slide {
         Some(progress) => slide_in(app, ui, list_only, progress),
         None => main_view(app, ui, list_only),
@@ -122,7 +117,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     dialogs::show(app, ctx);
     image_preview::show(app, ctx);
     image_preview::show_sticker(app, ctx);
-    call::show(app, ctx);
     image_editor::show(app, ctx);
     overlay::finish(ctx);
     drop_target(app, ctx);

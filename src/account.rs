@@ -146,12 +146,8 @@ pub struct Account {
     /// The call history row last picked on the Calls page, whose chat shows
     /// beside the list: its chat and its first call.
     pub picked_call: Option<(ChatId, String)>,
-    /// Whether the new-call list covers the call history.
-    pub new_call: bool,
     /// What the Calls list's search field holds.
     pub calls_search: String,
-    /// What the new-call list's search field holds.
-    pub new_call_search: String,
 }
 
 impl Account {
@@ -260,9 +256,7 @@ impl Account {
             call_log: Vec::new(),
             call_log_loaded: false,
             picked_call: None,
-            new_call: false,
             calls_search: String::new(),
-            new_call_search: String::new(),
         }
     }
 

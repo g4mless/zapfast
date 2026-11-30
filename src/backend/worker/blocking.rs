@@ -376,17 +376,6 @@ mod tests {
         assert!(!worker.destination_writable(PEER));
         assert!(!worker.forward_writable(PEER));
         assert!(worker.destination_writable("120363000000001@g.us"));
-        let generation = crate::calls::next_generation();
-        worker
-            .start_call(
-                PEER.into(),
-                false,
-                generation,
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            )
-            .await;
-        assert!(worker.call.is_none());
-        assert!(events.try_iter().any(|event| matches!(event, Event::Call(call) if call.generation == generation && !call.phase.is_live())));
     }
 
     #[tokio::test]

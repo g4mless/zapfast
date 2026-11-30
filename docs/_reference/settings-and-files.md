@@ -150,12 +150,12 @@ name or description, in the interface language or in English.
 - **Custom title bar** (Windows and Linux, off by default): ZapFast draws
   its own title bar instead of the desktop's. The window buttons sit in the
   top corner of whichever pane is there (the open chat's header, the info
-  panel, Settings, the Calls page, the call screen), on the left or the
+  panel, Settings, the Calls page), on the left or the
   right as GNOME's button layout says, or Windows 11's three caption
   buttons in the top right corner;
   the headers drag the window and a double-click maximizes or restores it,
   and the window's edges resize it. Turning it on or off replaces the
-  window at once, keeping the open chat and any call. It is off by default
+  window at once, keeping the open chat. It is off by default
   because some Intel graphics drivers draw a frameless window with a black
   band at the top, with clicks landing below where they are drawn. macOS
   always keeps its own traffic lights.
@@ -257,9 +257,7 @@ name or description, in the interface language or in English.
   expects), `socks5://host:port`, and `http://host:port`, each with an optional
   `user:password@`; a bare `host:port` is an HTTP proxy. Changing it reconnects
   at once. Empty uses `ALL_PROXY` or `HTTPS_PROXY` from the environment and
-  honors `NO_PROXY`. A call's signaling goes through the proxy, but its audio
-  and video do not: they travel over UDP straight to WhatsApp's call relays,
-  which see this computer's address.
+  honors `NO_PROXY`.
 - **GIPHY API key**: for GIF search, unless the build includes one. Set
   `ZAPFAST_GIPHY_KEY` at compile time to include a default key. The earlier
   `FASTSAPP_GIPHY_KEY` remains a fallback for existing builds.
@@ -339,35 +337,6 @@ message contents, phone numbers, or keys. Include the end of this file when
 reporting an issue. **Settings > Files > Log > Open** shows it. The run before
 is kept beside it as `zapfast.previous.log`: if ZapFast froze and you had to
 restart it, that file holds what happened.
-
-During a call the log also records the call's numbers every few seconds: the
-video rate, loss and keyframes in each direction, and the audio devices'
-health. They are counts and sizes only.
-
-### Saving a call's video for diagnosis
-
-To work on a video call's picture quality, start ZapFast with
-`ZAPFAST_CALL_VIDEO_DUMP` set to a folder. Each video call then writes the
-video it sends and the video it receives there, as raw H.264
-(`<time>-<call>-sent.h264` and `-received.h264`), which `ffmpeg` and media
-players read. Nothing is written without the variable. The files are the
-picture of both people on the call, so only set it for a call whose other side
-agreed, and delete the files when you are done.
-
-### Saving a call's audio for diagnosis
-
-To work on echo cancellation, start ZapFast with `ZAPFAST_CALL_AUDIO_DUMP` set
-to a folder. Each call's microphone stream then writes four files there,
-`<time>-<stream>-reference.wav` (the other side's voice as your speaker played
-it), `-microphone.wav` (your microphone before any processing), `-output.wav`
-(what was sent after echo cancellation, noise suppression and level control),
-all mono 16 kHz, and `-order.csv`, which lets a developer replay the recording
-through the echo canceller exactly as the call ran it
-(`cargo run --release --example aec_replay -- <folder>/<time>-<stream>-reference.wav`,
-with the options listed at the top of `examples/aec_replay.rs`).
-Nothing is written without the variable. The files are both people's voices,
-so only set it for a call whose other side agreed, and delete the files when
-you are done.
 
 ## Chat exports
 
