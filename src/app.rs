@@ -7012,7 +7012,8 @@ impl App {
         self.toasts.retain(|toast| {
             toast.kind == ToastKind::Error || toast.created.elapsed() < INFO_TOAST_LIFETIME
         });
-        if self.settings.check_for_updates
+        if crate::updates::ENABLED
+            && self.settings.check_for_updates
             && !self.backend.is_offline()
             && self
                 .last_update_check
@@ -23693,6 +23694,23 @@ mod tests {
         assert!(fading > 0.0 && fading < 1.0, "{fading}");
         assert_eq!(JumpHighlight::strength(JumpHighlight::DURATION), 0.0);
         assert_eq!(JumpHighlight::strength(10.0), 0.0);
+    }
+
+    #[test]
+    fn this_fork_never_asks_github_for_an_update() {
+        let directory = tempfile::tempdir().unwrap();
+        // The setting is on by default; the fork's switch overrides it.
+        let mut app = App::headless(AppDirs::under(directory.path()), Settings::default()).0;
+        assert!(app.settings.check_for_updates);
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.tick(&egui::Context::default());
+        assert!(
+            !std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|command| matches!(command, Command::CheckForUpdates)),
+            "updates are off while CONFIG names upstream's releases"
+        );
+        assert!(app.last_update_check.is_none());
     }
 
     #[test]

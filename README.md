@@ -4,7 +4,11 @@
 
 <h1 align="center">ZapFast</h1>
 
-<p align="center"><strong>WhatsApp, native and fast.</strong><br>A lightweight WhatsApp app for Linux, macOS, and Windows.</p>
+<p align="center"><strong>WhatsApp, native and fast.</strong><br>A lightweight WhatsApp app for Windows.</p>
+
+> This is a Windows-only fork of [crmne/zapfast](https://github.com/crmne/zapfast).
+> It builds, tests and ships for Windows alone. The guides at
+> [zapfast.rocks](https://zapfast.rocks/) are upstream's and cover every platform.
 
 <p align="center">
   <a href="https://zapfast.rocks/download/"><strong>Download</strong></a> ·
@@ -15,7 +19,7 @@
 
 <p align="center">
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-00a884" alt="Built with Rust"></a>
-  <a href="https://zapfast.rocks/download/"><img src="https://img.shields.io/badge/Linux_%C2%B7_macOS_%C2%B7_Windows-24292f" alt="Linux, macOS, and Windows"></a>
+  <a href="https://github.com/g4mless/zapfast/releases"><img src="https://img.shields.io/badge/Windows-24292f" alt="Windows"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-00a884" alt="MIT license"></a>
 </p>
 
@@ -62,11 +66,8 @@ https://github.com/user-attachments/assets/2bf86b54-45fc-4add-8de7-c426c3cdad9b
 
 | Platform | Installation |
 |---|---|
-| **macOS** | `brew install --cask crmne/tap/zapfast`, or [download the Mac app](https://zapfast.rocks/download/#macos). |
-| **Arch Linux** | `yay -S zapfast-bin` |
-| **Windows** | Choose your build on the [Download page](https://zapfast.rocks/download/#windows). |
-| **Other Linux** | Find Nix, AppImage, and other options on the [Download page](https://zapfast.rocks/download/#linux). |
-| **From source** | Follow [Getting started](https://zapfast.rocks/getting-started/) for dependencies and commands. |
+| **Windows** | Download the MSI or the portable zip from this fork's [Releases](https://github.com/g4mless/zapfast/releases). |
+| **From source** | Install Rust and run `cargo build --release`; see [Getting started](https://zapfast.rocks/getting-started/). |
 
 ## Link your phone
 
@@ -111,7 +112,7 @@ cargo run --features demo -- --demo
 demo pages, screenshots, and recorded tours, and
 [PACKAGING.md](PACKAGING.md) releases and packages.
 
-Native notifications use Fastframe on Linux, macOS and Windows. ZapFast keeps
+Native notifications use Fastframe. ZapFast keeps
 its account/chat routing, privacy settings, notification limits and sound
 previews. Clicks open the announced message; reading a chat withdraws its
 tracked notifications. OS permissions and notification presentation still apply.

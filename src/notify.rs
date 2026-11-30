@@ -465,7 +465,7 @@ fn deliver(
                 // ZapFast's green, the theme's accent, behind the logo on
                 // Windows toasts, so Windows 11's dark theme leaves it as drawn.
                 .logo(
-                    include_bytes!("../packaging/macos/icon-1024.png"),
+                    include_bytes!("../packaging/icons/zapfast.png"),
                     [0x00, 0xa8, 0x84],
                 ),
         )
@@ -531,23 +531,6 @@ fn deliver(
 
 #[cfg(test)]
 mod tests {
-    /// Notifications on macOS need the bundle's own identifier, or the
-    /// system never asks for permission.
-    #[test]
-    fn the_macos_notification_identity_is_the_bundle_identifier() {
-        let plist = include_str!("../packaging/macos/Info.plist");
-        let key = "<key>CFBundleIdentifier</key>";
-        let after = &plist[plist.find(key).expect("Info.plist names the bundle") + key.len()..];
-        let value = after
-            .trim_start()
-            .strip_prefix("<string>")
-            .and_then(|rest| rest.split_once("</string>"))
-            .map(|(value, _)| value);
-        assert_eq!(value, Some(super::MACOS_BUNDLE_ID));
-        #[cfg(target_os = "macos")]
-        assert_eq!(super::notification_app_id(), super::MACOS_BUNDLE_ID);
-    }
-
     #[test]
     fn badge_description_agrees_with_the_count() {
         use crate::i18n::Locale;
@@ -576,18 +559,6 @@ mod tests {
         assert_eq!(
             native_sound(&NotificationSound::None),
             fastframe_notifications::Sound::Silent
-        );
-    }
-
-    #[test]
-    fn the_bundle_script_ships_every_built_in_sound() {
-        let script = include_str!("../packaging/macos/bundle.sh");
-        for sound in [NotificationSound::Receive, NotificationSound::Alert] {
-            assert!(script.contains(sound_file(&sound).expect("bundled sound")));
-        }
-        assert_eq!(
-            sound_file(&NotificationSound::Custom("/a.wav".into())),
-            None
         );
     }
 

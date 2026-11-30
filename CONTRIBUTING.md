@@ -49,9 +49,9 @@ release status stated. Reopen the issue if it persists after updating.
    settings, modes, and speculative features.
 3. **Honest integrations.** Use whatsapp-rust for what it supports. Do not
    advertise a capability merely because a protobuf field exists for it.
-4. **Cross-platform by default.** Linux, macOS, and Windows are supported
-   products. Platform-specific code must be isolated and the other targets
-   must keep compiling.
+4. **Windows only.** This fork builds, tests and ships for Windows. The Linux
+   and macOS code inherited from upstream stays behind its `cfg` blocks and is
+   neither built nor maintained here.
 5. **Small dependency surface.** Reuse the standard library and existing
    crates where practical. A new dependency needs a concrete benefit worth its
    build time, binary size, maintenance, and security cost. Crates come from
@@ -123,11 +123,7 @@ itself edits its PO file and passes `.github/scripts/update-translations.sh
 --check`, using GNU gettext tools with Rust support. Normal Cargo builds compile
 the catalogs without gettext tools.
 
-Linux needs the development packages listed in
-[Getting started](https://zapfast.rocks/getting-started/); `nix develop`
-provides the complete development environment. When changing `Cargo.lock` or
-`flake.nix`, also verify `nix build` on a Nix host or wait for the Nix CI job.
-Passing CI is required, but does not replace review for correctness, product
+Run these on Windows, the only platform CI checks. Passing CI is required, but does not replace review for correctness, product
 fit, maintainability, or security.
 
 `AGENTS.md` describes the architecture and conventions in more detail.
