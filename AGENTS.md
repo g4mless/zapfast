@@ -648,7 +648,8 @@ not a platform it supports.
   On Windows and Linux, Settings > Appearance > Custom title bar
   (`settings.custom_titlebar`, off by default for Intel drivers that
   mis-draw a frameless window, Spotifast #348/#554) draws fastframe-titlebar's
-  caption buttons instead: `main` calls `init` and `set_enabled` before the
+  caption buttons instead (on Windows, Windows 11's own from `ui/caption.rs`,
+  46 by 32 points in the corner, which `theme::caption_footprint` reports): `main` calls `init` and `set_enabled` before the
   first window, `native_options` sets `with_decorations(!enabled())`, and
   `SetCustomTitlebar` replaces the window through `Closed::Reopen`.
   `ui::window_chrome` draws the buttons last each frame and keeps their areas

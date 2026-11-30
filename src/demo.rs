@@ -9895,15 +9895,15 @@ mod tests {
         }
     }
 
-    /// Where fastframe-titlebar draws the caption buttons for a footprint
-    /// in a window `width` wide: GNOME's round ones from 14 to 42 points
-    /// down, or Windows' square ones centred in the header's height.
+    /// Where the caption buttons stand for a footprint in a window `width`
+    /// wide: fastframe-titlebar's round GNOME ones from 14 to 42 points
+    /// down, or Windows 11's, which ZapFast draws, down the whole caption row.
     fn caption_rects(footprint: fastframe_titlebar::Footprint, width: f32) -> Vec<egui::Rect> {
-        let linux = footprint.height < crate::theme::TOP_BAR_HEIGHT;
+        let linux = footprint.height == 41.0;
         let (top, bottom) = if linux {
             (0.0, 42.0)
         } else {
-            (0.0, (footprint.height - 36.0) / 2.0 + 2.0 + 36.0)
+            (0.0, footprint.height)
         };
         let mut rects = Vec::new();
         if footprint.left > 0.0 {
@@ -9969,7 +9969,7 @@ mod tests {
     /// With the title bar ZapFast draws on Windows and Linux, no header
     /// control lies under the caption buttons, at either end of the top edge
     /// and in each layout: GNOME's buttons at the right or the left, and
-    /// Windows' taller row. Headers that reach a corner leave the buttons
+    /// Windows 11's wider corner. Headers that reach a corner leave the buttons
     /// room beside their own controls, or move them down when narrow.
     ///
     /// Not on macOS, which never draws them: its headers keep the traffic
@@ -9996,11 +9996,11 @@ mod tests {
                 right: 0.0,
                 height: 41.0,
             },
-            // Windows: three square buttons centred in the header's height.
+            // Windows 11: three 46 by 32 point buttons in the corner.
             Footprint {
                 left: 0.0,
-                right: 3.0 * 36.0 + 5.0,
-                height: crate::theme::TOP_BAR_HEIGHT,
+                right: 3.0 * 46.0,
+                height: 32.0,
             },
         ];
         let wide = egui::vec2(1180.0, 780.0);
@@ -10082,8 +10082,8 @@ mod tests {
         for footprint in [
             fastframe_titlebar::Footprint {
                 left: 0.0,
-                right: 113.0,
-                height: crate::theme::TOP_BAR_HEIGHT,
+                right: 3.0 * 46.0,
+                height: 32.0,
             },
             fastframe_titlebar::Footprint {
                 left: 122.0,

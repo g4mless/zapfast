@@ -4,6 +4,8 @@ pub mod accounts;
 mod attachment_preview;
 mod blocking;
 pub mod call;
+#[cfg(windows)]
+pub(crate) mod caption;
 pub mod calls;
 mod chat_export;
 pub mod chats;
@@ -977,6 +979,29 @@ fn window_chrome(app: &App, ui: &mut egui::Ui) {
     if !fastframe_titlebar::enabled() {
         return;
     }
+    // Literal calls, so xgettext extracts each label.
+    let minimize = crate::i18n::gettext(app.locale, "Minimize");
+    let maximize = crate::i18n::gettext(app.locale, "Maximize");
+    let restore = crate::i18n::gettext(app.locale, "Restore");
+    let close = crate::i18n::gettext(app.locale, "Close");
+    let labels = fastframe_titlebar::Labels {
+        minimize: &minimize,
+        maximize: &maximize,
+        restore: &restore,
+        close: &close,
+    };
+    // Windows 11's own buttons, which fastframe-titlebar's square ones only
+    // approximate.
+    #[cfg(windows)]
+    caption::show(ui, &app.palette, &labels);
+    #[cfg(not(windows))]
+    linux_caption_buttons(app, ui, &labels);
+    fastframe_titlebar::resize(ui);
+}
+
+/// fastframe-titlebar's caption buttons, where ZapFast draws none of its own.
+#[cfg(not(windows))]
+fn linux_caption_buttons(app: &App, ui: &mut egui::Ui, labels: &fastframe_titlebar::Labels<'_>) {
     let palette = app.palette;
     let style = fastframe_titlebar::Style {
         // GNOME's round buttons carry the text colour on the hover surface;
@@ -989,18 +1014,7 @@ fn window_chrome(app: &App, ui: &mut egui::Ui) {
         button: palette.surface_hover,
         header_height: theme::TOP_BAR_HEIGHT,
     };
-    // Literal calls, so xgettext extracts each label.
-    let minimize = crate::i18n::gettext(app.locale, "Minimize");
-    let maximize = crate::i18n::gettext(app.locale, "Maximize");
-    let restore = crate::i18n::gettext(app.locale, "Restore");
-    let close = crate::i18n::gettext(app.locale, "Close");
-    let labels = fastframe_titlebar::Labels {
-        minimize: &minimize,
-        maximize: &maximize,
-        restore: &restore,
-        close: &close,
-    };
-    fastframe_titlebar::controls(ui, &style, &labels);
+    fastframe_titlebar::controls(ui, &style, labels);
     // The buttons draw in egui's foreground layer, as the call screen, the
     // media viewer and dialogs do; a newer area there would cover them, and a
     // modal one would take their clicks. These are the crate's area names.
@@ -1017,7 +1031,6 @@ fn window_chrome(app: &App, ui: &mut egui::Ui) {
             egui::Id::unique(area),
         ));
     }
-    fastframe_titlebar::resize(ui);
 }
 
 #[cfg(test)]

@@ -1528,6 +1528,14 @@ pub fn caption_footprint(ctx: &egui::Context) -> fastframe_titlebar::Footprint {
     if cfg!(target_os = "macos") {
         return fastframe_titlebar::Footprint::default();
     }
+    // Windows 11's buttons, which ZapFast draws itself (`ui::caption`).
+    #[cfg(windows)]
+    return if fastframe_titlebar::visible(ctx) {
+        crate::ui::caption::footprint()
+    } else {
+        fastframe_titlebar::Footprint::default()
+    };
+    #[cfg(not(windows))]
     fastframe_titlebar::footprint(ctx, TOP_BAR_HEIGHT)
 }
 
