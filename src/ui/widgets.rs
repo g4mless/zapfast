@@ -928,31 +928,15 @@ pub fn menu_separator(ui: &mut Ui, palette: &Palette) {
     );
 }
 
-/// Shows `frame` raised like a message bubble: the same soft lift shadow
-/// below it and the faint raised edge along its top, for surfaces that sit
-/// on the chat (the composer, and the strips above it).
+/// Shows `frame` flat, as a message bubble is, for surfaces that sit on the
+/// chat (the composer, and the strips above it): no shadow and no lit edge.
 pub fn raised<R>(
     ui: &mut Ui,
-    palette: &Palette,
+    _palette: &Palette,
     frame: egui::Frame,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    // Reserved before the frame paints, so the edge lies under its fill.
-    let edge_at = ui.painter().add(egui::Shape::Noop);
-    let (fill, radius) = (frame.fill, frame.corner_radius);
-    let shown = frame.shadow(palette.bubble_shadow()).show(ui, add);
-    ui.painter().set(
-        edge_at,
-        egui::Shape::rect_filled(
-            shown
-                .response
-                .rect
-                .translate(vec2(0.0, -theme::RAISED_EDGE)),
-            radius,
-            palette.raised_edge(fill),
-        ),
-    );
-    shown
+    frame.shadow(egui::epaint::Shadow::NONE).show(ui, add)
 }
 
 /// Shared popup-menu frame.
@@ -1268,16 +1252,7 @@ pub fn highlight_card(ui: &Ui, palette: &Palette, card: Rect, color: Color32) {
             .rect_filled(card, radius, palette.tint(strength));
         return;
     }
-    // Raised like a message bubble, only more gently: the list sits on a
-    // flat panel, and a hovered row should not jump out.
-    let mut shadow = palette.bubble_shadow();
-    shadow.color = shadow.color.gamma_multiply(0.6);
-    ui.painter().add(shadow.as_shape(card, radius));
-    ui.painter().rect_filled(
-        card.translate(vec2(0.0, -theme::RAISED_EDGE)),
-        radius,
-        palette.raised_edge(color),
-    );
+    // Flat, as a message bubble is.
     ui.painter().rect_filled(card, radius, color);
 }
 
@@ -1498,7 +1473,7 @@ pub fn bubble_corners(tail: Option<Side>) -> CornerRadius {
     corners
 }
 
-/// A message bubble's backdrop: its soft shadow, its fill, and on the first
+/// A message bubble's backdrop: its flat fill, and on the first
 /// message of a run a small tail at the top corner toward the sender, as the
 /// phone draws it. A handful of vertices; bubbles off screen are culled
 /// before tessellation. `pixels_per_point` sets the soft edge the Messages
@@ -1531,8 +1506,6 @@ pub fn bubble_shape(
         return egui::Shape::mesh(fill_outline(&outline, color, 1.0 / pixels_per_point));
     }
     let corners = bubble_corners(tail);
-    let shadow = palette.bubble_shadow();
-    let mut shapes = vec![egui::Shape::Rect(shadow.as_shape(rect, corners))];
     // The tail overlaps the bubble by a few points so no seam shows where
     // the two anti-aliased edges meet.
     let tail_points = tail.map(|side| {
@@ -1553,28 +1526,8 @@ pub fn bubble_shape(
         }
         points
     });
-    if let Some(points) = &tail_points {
-        let offset = vec2(shadow.offset[0].into(), shadow.offset[1].into());
-        let points: Vec<_> = points.iter().map(|point| *point + offset).collect();
-        shapes.push(soft_triangle(&points, shadow.color, shadow.blur.into()));
-    }
-    // The raised edge: the same outline a hair higher, under the fill, so
-    // only its top shows, thinning out down the rounded corners.
-    let edge = palette.raised_edge(fill);
-    let lift = vec2(0.0, -theme::RAISED_EDGE);
-    shapes.push(egui::Shape::rect_filled(
-        rect.translate(lift),
-        corners,
-        edge,
-    ));
-    if let Some(points) = &tail_points {
-        shapes.push(egui::Shape::convex_polygon(
-            points.iter().map(|point| *point + lift).collect(),
-            edge,
-            Stroke::NONE,
-        ));
-    }
-    shapes.push(egui::Shape::rect_filled(rect, corners, fill));
+    // Flat: no shadow under it and no lit edge along its top.
+    let mut shapes = vec![egui::Shape::rect_filled(rect, corners, fill)];
     if let Some(points) = tail_points {
         shapes.push(egui::Shape::convex_polygon(points, fill, Stroke::NONE));
     }
@@ -1925,32 +1878,6 @@ fn ear_clip(points: &[egui::Pos2], winding: f32) -> Vec<[u32; 3]> {
     triangles
 }
 
-/// A triangle in `color` that fades out over `blur` points around its
-/// edges, like the blurred shadow of the bubble it belongs to: a sharp one
-/// showed as a grey wedge beneath the tail's tip. Six vertices.
-fn soft_triangle(points: &[egui::Pos2], color: Color32, blur: f32) -> egui::Shape {
-    let centre = (points
-        .iter()
-        .fold(Vec2::ZERO, |sum, point| sum + point.to_vec2())
-        / points.len() as f32)
-        .to_pos2();
-    let mut mesh = egui::Mesh::default();
-    for point in points {
-        let out = (*point - centre).normalized();
-        mesh.colored_vertex(*point - out * blur / 4.0, color);
-        mesh.colored_vertex(*point + out * blur / 2.0, Color32::TRANSPARENT);
-    }
-    let count = points.len() as u32;
-    // Inner vertices are even, their faded partners odd.
-    mesh.add_triangle(0, 2, 4);
-    for index in 0..count {
-        let next = (index + 1) % count;
-        mesh.add_triangle(2 * index, 2 * index + 1, 2 * next + 1);
-        mesh.add_triangle(2 * index, 2 * next + 1, 2 * next);
-    }
-    egui::Shape::mesh(mesh)
-}
-
 /// Small pill label used for date separators and pinned markers.
 pub fn chip(ui: &mut Ui, palette: &Palette, label: &str) -> egui::Response {
     let galley =
@@ -1979,13 +1906,6 @@ pub fn chip(ui: &mut Ui, palette: &Palette, label: &str) -> egui::Response {
         } else {
             palette.panel
         };
-        ui.painter()
-            .add(palette.bubble_shadow().as_shape(rect, radius));
-        ui.painter().rect_filled(
-            rect.translate(vec2(0.0, -theme::RAISED_EDGE)),
-            radius,
-            palette.raised_edge(fill),
-        );
         ui.painter().rect_filled(rect, radius, fill);
         ui.painter().galley(
             rect.center() - galley.size() / 2.0,
@@ -2554,7 +2474,7 @@ mod tests {
     }
 
     #[test]
-    fn a_raised_frame_draws_its_edge_under_its_fill() {
+    fn a_raised_frame_is_flat() {
         let palette = Palette::dark();
         let ctx = egui::Context::default();
         let mut rect = Rect::NOTHING;
@@ -2585,18 +2505,19 @@ mod tests {
                 _ => {}
             }
         }
-        let edge = fills
-            .iter()
-            .position(|(at, fill)| {
-                *at == rect.translate(vec2(0.0, -theme::RAISED_EDGE))
-                    && *fill == palette.raised_edge(palette.surface)
-            })
-            .expect("the edge is drawn");
-        let body = fills
-            .iter()
-            .position(|(at, fill)| *at == rect && *fill == palette.surface)
-            .expect("the frame is drawn");
-        assert!(edge < body, "the edge lies under the fill");
+        assert!(
+            fills
+                .iter()
+                .any(|(at, fill)| *at == rect && *fill == palette.surface),
+            "the frame is drawn"
+        );
+        // No lit edge or shadow beside its fill.
+        assert!(
+            fills
+                .iter()
+                .all(|(at, fill)| *at == rect || *fill == Color32::TRANSPARENT),
+            "{fills:?}"
+        );
     }
 
     #[test]
@@ -2616,7 +2537,7 @@ mod tests {
                 panic!("a bubble is a list of shapes");
             };
             // The tail's tip reaches out of the bubble at its top edge. The
-            // tail is the last filled triangle, over its shadow and edge.
+            // tail is the last filled triangle, over the bubble's fill.
             let tip = shapes
                 .iter()
                 .rev()
