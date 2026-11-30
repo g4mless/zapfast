@@ -21055,12 +21055,12 @@ mod tests {
         let ctx = egui::Context::default();
         app.attach(&ctx);
         assert_eq!(app.settings.font, FontChoice::System);
-        app.apply(Action::SetFont(FontChoice::Inter), &ctx);
-        assert_eq!(app.settings.font, FontChoice::Inter);
-        assert!(crate::theme::inter_chosen());
+        app.apply(Action::SetFont(FontChoice::GoogleSans), &ctx);
+        assert_eq!(app.settings.font, FontChoice::GoogleSans);
+        assert!(crate::theme::google_sans_chosen());
         app.apply(Action::SetFont(FontChoice::System), &ctx);
         assert_eq!(app.settings.font, FontChoice::System);
-        assert!(!crate::theme::inter_chosen());
+        assert!(!crate::theme::google_sans_chosen());
     }
 
     /// A video opens in the viewer at a size worth the room, goes back to

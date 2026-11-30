@@ -61,17 +61,19 @@ pub enum FontChoice {
     /// The platform's own interface font.
     #[default]
     System,
-    /// The bundled Inter, the same on every machine.
-    Inter,
+    /// The bundled Google Sans, the same on every machine. It took the
+    /// bundled Inter's place, so a saved `inter` chooses it.
+    #[serde(rename = "googlesans", alias = "inter")]
+    GoogleSans,
 }
 
 impl FontChoice {
-    pub const ALL: [FontChoice; 2] = [Self::System, Self::Inter];
+    pub const ALL: [FontChoice; 2] = [Self::System, Self::GoogleSans];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::System => "System",
-            Self::Inter => "Inter",
+            Self::GoogleSans => "Google Sans",
         }
     }
 }
@@ -1027,15 +1029,18 @@ mod tests {
     }
 
     /// Settings written before the font could be chosen draw with the
-    /// platform's; the choice is saved by name.
+    /// platform's; the choice is saved by name, and Inter, which Google Sans
+    /// replaced, reads as Google Sans.
     #[test]
     fn the_font_defaults_to_the_platform_and_is_saved_by_name() {
         let older: Settings = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
         assert_eq!(older.font, FontChoice::System);
-        let chosen: Settings = serde_json::from_str(r#"{"font":"inter"}"#).unwrap();
-        assert_eq!(chosen.font, FontChoice::Inter);
+        let chosen: Settings = serde_json::from_str(r#"{"font":"googlesans"}"#).unwrap();
+        assert_eq!(chosen.font, FontChoice::GoogleSans);
         let saved = serde_json::to_value(&chosen).unwrap();
-        assert_eq!(saved["font"], "inter");
+        assert_eq!(saved["font"], "googlesans");
+        let inter: Settings = serde_json::from_str(r#"{"font":"inter"}"#).unwrap();
+        assert_eq!(inter.font, FontChoice::GoogleSans);
     }
 
     /// The Messages theme is saved by name, and palettes cached before

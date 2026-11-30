@@ -131,10 +131,13 @@ pub fn prepare(app: &mut App) {
 /// local stickers and GIFs in place of downloads.
 fn common_setup(app: &mut App) {
     assert!(app.backend.is_offline(), "a tour requires an offline app");
-    // `ZAPFAST_DEMO_FONT=inter` draws the tour in the bundled Inter, the same
-    // on every machine, instead of the platform's font.
-    if std::env::var("ZAPFAST_DEMO_FONT").is_ok_and(|font| font.eq_ignore_ascii_case("inter")) {
-        app.settings.font = crate::settings::FontChoice::Inter;
+    // `ZAPFAST_DEMO_FONT=googlesans` draws the tour in the bundled Google
+    // Sans, the same on every machine, instead of the platform's font.
+    // `inter` still asks for it, from before Google Sans replaced Inter.
+    if std::env::var("ZAPFAST_DEMO_FONT").is_ok_and(|font| {
+        font.eq_ignore_ascii_case("googlesans") || font.eq_ignore_ascii_case("inter")
+    }) {
+        app.settings.font = crate::settings::FontChoice::GoogleSans;
     }
     app.settings.theme = ThemeChoice::Dark;
     app.settings.keep_running_in_background = false;

@@ -732,44 +732,69 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
     ctx.set_global_style(style);
 }
 
-/// Whether the interface is drawn in the bundled Inter instead of the
+/// Google Sans, the variable font from google/fonts (`ofl/googlesans`),
+/// under the SIL Open Font License 1.1 (`assets/fonts/GoogleSans-LICENSE.txt`).
+const GOOGLE_SANS: &[u8] = include_bytes!("../assets/fonts/GoogleSans.ttf");
+
+/// Whether the interface is drawn in the bundled Google Sans instead of the
 /// platform's font (Settings, Appearance, Font).
-static INTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GOOGLE_SANS_CHOSEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Chooses the interface's typeface and installs it. Call it before
 /// [`install`] with the saved choice, and again when the choice changes.
 pub fn set_font(ctx: &egui::Context, font: crate::settings::FontChoice) {
-    let inter = font == crate::settings::FontChoice::Inter;
-    if INTER.swap(inter, std::sync::atomic::Ordering::AcqRel) != inter {
+    let google_sans = font == crate::settings::FontChoice::GoogleSans;
+    if GOOGLE_SANS_CHOSEN.swap(google_sans, std::sync::atomic::Ordering::AcqRel) != google_sans {
         install_fonts(ctx);
     }
 }
 
-/// Whether Inter is the chosen typeface.
+/// Whether Google Sans is the chosen typeface.
 #[cfg(test)]
-pub fn inter_chosen() -> bool {
-    INTER.load(std::sync::atomic::Ordering::Acquire)
+pub fn google_sans_chosen() -> bool {
+    GOOGLE_SANS_CHOSEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// The typeface the interface is asked to draw with: the setting's, and
-/// always Inter in tests, so layouts do not depend on the machine.
+/// The face behind the interface: the platform's, or Inter behind Google
+/// Sans for what it lacks, and always Inter in tests, so layouts do not
+/// depend on the machine.
 fn primary_font() -> fastframe_fonts::Primary {
-    if cfg!(test) || INTER.load(std::sync::atomic::Ordering::Acquire) {
+    if cfg!(test) || GOOGLE_SANS_CHOSEN.load(std::sync::atomic::Ordering::Acquire) {
         fastframe_fonts::Primary::Inter
     } else {
         fastframe_fonts::Primary::System
     }
 }
 
-/// The chosen interface font at four weights (the platform's, or Inter
-/// where there is none), egui's own fonts behind it, and installed fonts
-/// for the scripts it lacks, hinted as the desktop asks. Inter also draws
-/// the [`tabular`] timers.
+/// The bundled Google Sans, read once. `None` only if the bundled file
+/// were broken, when the interface keeps Inter.
+fn google_sans() -> Option<&'static fastframe_fonts::LocalFont> {
+    static FACE: std::sync::OnceLock<Option<fastframe_fonts::LocalFont>> =
+        std::sync::OnceLock::new();
+    FACE.get_or_init(|| {
+        fastframe_fonts::LocalFont::from_bytes(GOOGLE_SANS.to_vec(), 0)
+            .map_err(|error| log::warn!("the bundled Google Sans cannot be used: {error}"))
+            .ok()
+    })
+    .as_ref()
+}
+
+/// The chosen interface font at four weights (the platform's, or Google
+/// Sans with Inter behind it), egui's own fonts behind it, and installed
+/// fonts for the scripts it lacks, hinted as the desktop asks. Inter also
+/// draws the [`tabular`] timers.
 fn install_fonts(ctx: &egui::Context) {
     let primary = primary_font();
-    let mut fonts = fastframe_fonts::FontSetup::default()
-        .primary(primary)
-        .definitions();
+    let mut setup = fastframe_fonts::FontSetup::default().primary(primary);
+    // Tests stay on Inter alone, so their layouts keep its metrics.
+    if !cfg!(test)
+        && GOOGLE_SANS_CHOSEN.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(face) = google_sans()
+    {
+        setup = setup.local_font(face.clone());
+    }
+    let mut fonts = setup.definitions();
     add_tabular(&mut fonts);
     text_rendering().apply_to(&mut fonts);
     ctx.set_fonts(fonts);
