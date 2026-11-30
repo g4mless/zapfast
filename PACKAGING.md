@@ -17,6 +17,10 @@ native-packages build --version 1.2.3 --target windows-amd64 --defer-recipes --o
 release job copies them. `packaging.yml` installs, updates and removes the MSI
 on every change to its packaging.
 
+To try a branch without a release, run the Build workflow (Actions > Build >
+Run workflow): it uploads an unsigned release build of `zapfast.exe` as an
+artifact, for x64 and, when asked, arm64.
+
 To upgrade the tool, change `tool.version` in `native-packages.yaml` and every
 `gem install native-packages` pin in the workflows together.
 
