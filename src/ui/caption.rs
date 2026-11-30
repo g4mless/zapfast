@@ -54,7 +54,7 @@ pub fn show(ui: &egui::Ui, palette: &Palette, labels: &fastframe_titlebar::Label
         pos2(window.right() - 3.0 * BUTTON.x, window.top()),
         vec2(3.0 * BUTTON.x, BUTTON.y),
     );
-    let shown = egui::Area::new(egui::Id::new("zapfast-caption-buttons"))
+    let shown = egui::Area::new(egui::Id::unique("zapfast-caption-buttons"))
         .order(egui::Order::Foreground)
         .fixed_pos(strip.min)
         .constrain(false)
@@ -99,7 +99,7 @@ fn caption_button(
             sense.max.x -= RESIZE_BORDER;
         }
     }
-    let id = ui.id().with(("caption", button as u8));
+    let id = ui.scope_id().with(("caption", button as u8));
     let response = ui.interact(sense, id, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
 
