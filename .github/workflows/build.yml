@@ -1,0 +1,56 @@
+name: Build
+
+# Builds ZapFast for Windows on request, without a tag or a release: Actions >
+# Build > Run workflow, then download the artifact from the run's summary.
+# The binaries are release builds of the chosen branch, unsigned, and report
+# the version in Cargo.toml. Releases still come from release.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      arm64:
+        description: Also build for Windows on Arm (arm64)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # As in release.yml: without the secret the GIF picker asks for a key.
+  ZAPFAST_GIPHY_KEY: ${{ secrets.ZAPFAST_GIPHY_KEY || secrets.FASTSAPP_GIPHY_KEY }}
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: windows-latest
+    # A cold release build with thin LTO and one codegen unit is slow.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.arm64 && '["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]' || '["x86_64-pc-windows-msvc"]') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # The repository pins its toolchain; add the target's standard library
+      # to the toolchain the pin actually resolves to.
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          name="zapfast-${GITHUB_SHA::7}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/zapfast.exe" "dist/$name/"
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md packaging/zapfast-portable.txt "dist/$name/"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      # Actions zips the folder itself; the download is that zip.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}
+          if-no-files-found: error
