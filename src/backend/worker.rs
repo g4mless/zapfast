@@ -1109,6 +1109,7 @@ pub async fn run(
         older_ids_match: false,
         interactive_sending: HashMap::new(),
         awaiting_ack: HashMap::new(),
+        server_clock_offset: 0,
         send_turns: HashMap::new(),
         receipts_watch: None,
         receipts_pruned: Instant::now(),
@@ -1500,8 +1501,9 @@ struct FileSendOptions {
 /// What a server ack settles.
 #[derive(Clone)]
 enum AwaitingAck {
-    /// One of our sent messages, not yet placed at the server's time.
-    Message(ChatId),
+    /// One of our sent messages, not yet placed at the server's time, and
+    /// the server clock offset its stamp was given.
+    Message(ChatId, i64),
     /// A direct disappearing-timer change, not yet accepted.
     Timer(disappearing::TimerAck),
 }
@@ -1555,6 +1557,11 @@ struct Worker {
     /// whose first ack's server time replaces their local stamp, and direct
     /// disappearing-timer changes, which are written only once accepted.
     awaiting_ack: HashMap<String, AwaitingAck>,
+    /// Seconds the last ack that moved a sent message moved it by: how far
+    /// WhatsApp's server clock is ahead of ours (behind when negative). A new
+    /// message is stamped with it, so it never sorts above the one before it,
+    /// already moved to the server's time, while it waits for its own ack.
+    server_clock_offset: i64,
     /// Per chat, resolved when the attachment queued last has gone out.
     send_turns: HashMap<ChatId, oneshot::Receiver<()>>,
     /// The group message whose "Message info" is open.
@@ -2486,7 +2493,7 @@ impl Worker {
             return;
         }
         match self.awaiting_ack.get(&ack.id).cloned() {
-            Some(AwaitingAck::Message(chat)) => self.place_sent_message(chat, ack),
+            Some(AwaitingAck::Message(chat, offset)) => self.place_sent_message(chat, offset, ack),
             Some(AwaitingAck::Timer(_)) => self.settle_timer_ack(ack),
             // An ack can outrun the completion that names the timer change it
             // belongs to; hold it briefly, bounded in time and count.
@@ -2498,14 +2505,19 @@ impl Worker {
     /// Only the first ack with a time counts: a resend after a retry receipt
     /// is acked again, later, and must not move the message down the chat.
     /// An ack without a usable time leaves the message waiting for one.
-    fn place_sent_message(&mut self, chat: ChatId, ack: &wa_events::ServerAck) {
+    /// `offset` is what the message's stamp already added to our clock.
+    fn place_sent_message(&mut self, chat: ChatId, offset: i64, ack: &wa_events::ServerAck) {
         let Some(at) = ack.timestamp.filter(|_| ack.error.is_none()) else {
             return;
         };
         match self.archive.restamp_sent(&chat, &ack.id, at.timestamp()) {
-            Ok(changed) => {
+            Ok(replaced) => {
                 self.awaiting_ack.remove(&ack.id);
-                if changed {
+                if let Some(stamp) = replaced {
+                    // Measured from our own clock's stamp, so a message
+                    // stamped after this one is placed after it too.
+                    self.server_clock_offset =
+                        at.timestamp().saturating_sub(stamp.saturating_sub(offset));
                     self.emit_message(&chat, &ack.id);
                     self.emit_chat(&chat);
                 }
@@ -6155,6 +6167,14 @@ impl Worker {
         let existing = self.archive.message(&chat, &message.id).ok().flatten();
         let is_new = existing.is_none();
         let mut message = message;
+        // Our own new message carries this computer's clock until its ack:
+        // move it to the server's, where the one before it already is.
+        let offset = if is_new && message.from_me && message.status == Delivery::Pending {
+            self.server_clock_offset
+        } else {
+            0
+        };
+        message.timestamp = message.timestamp.saturating_add(offset);
         // A duplicate delivery or a history replay reclassifies the same
         // message. Carry what the row already knew about its files over, or
         // the insert below replaces the content with a fresh classification
@@ -6171,7 +6191,7 @@ impl Worker {
         if message.from_me && message.status == Delivery::Pending {
             self.awaiting_ack.insert(
                 message.id.clone(),
-                AwaitingAck::Message(message.chat.clone()),
+                AwaitingAck::Message(message.chat.clone(), offset),
             );
         }
         self.retire_local_call_twins(&message);
@@ -20789,6 +20809,7 @@ mod receipt_tests {
             older_ids_match: false,
             interactive_sending: HashMap::new(),
             awaiting_ack: HashMap::new(),
+            server_clock_offset: 0,
             send_turns: HashMap::new(),
             receipts_watch: None,
             receipts_pruned: Instant::now(),
@@ -24240,12 +24261,6 @@ mod receipt_tests {
         let stamp = |worker: &Worker, id: &str| {
             worker.archive.message(PEER, id).unwrap().unwrap().timestamp
         };
-        worker.server_ack(&ack("mine", "message", 140));
-        assert_eq!(stamp(&worker, "mine"), 140);
-        // A resend is acked again, later; the first ack already placed it.
-        worker.server_ack(&ack("mine", "message", 500));
-        assert_eq!(stamp(&worker, "mine"), 140);
-        // An ack for another kind of stanza never moves a message.
         worker.store_message(
             Message {
                 status: Delivery::Pending,
@@ -24254,8 +24269,53 @@ mod receipt_tests {
             None,
             None,
         );
+        worker.server_ack(&ack("mine", "message", 140));
+        assert_eq!(stamp(&worker, "mine"), 140);
+        // A resend is acked again, later; the first ack already placed it.
+        worker.server_ack(&ack("mine", "message", 500));
+        assert_eq!(stamp(&worker, "mine"), 140);
+        // An ack for another kind of stanza never moves a message.
         worker.server_ack(&ack("other", "receipt", 90));
         assert_eq!(stamp(&worker, "other"), 300);
+    }
+
+    #[test]
+    fn a_message_sent_after_an_ack_takes_the_servers_clock() {
+        let (mut worker, _events, _inbox, _wa) = worker();
+        let pending = |id: &str, at: i64| Message {
+            status: Delivery::Pending,
+            ..own_message(id, at)
+        };
+        let ack = |id: &str, at: i64| {
+            wa_events::ServerAck::builder()
+                .id(id.to_owned())
+                .class("message".to_owned())
+                .timestamp(whatsapp_rust::wacore::time::from_secs(at).unwrap())
+                .build()
+        };
+        let stamp = |worker: &Worker, id: &str| {
+            worker.archive.message(PEER, id).unwrap().unwrap().timestamp
+        };
+        // Our clock is 10 seconds behind: the server placed the first at 110.
+        worker.store_message(pending("first", 100), None, None);
+        worker.server_ack(&ack("first", 110));
+        // Sent 5 seconds later by our clock, before its own ack: still below
+        // the first if it kept our clock's 105.
+        worker.store_message(pending("second", 105), None, None);
+        assert_eq!(stamp(&worker, "first"), 110);
+        assert_eq!(stamp(&worker, "second"), 115);
+        let order = worker
+            .archive
+            .messages(PEER, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>();
+        assert_eq!(order, ["first", "second"]);
+        // Its ack measures from our clock's 105, not the stamp it was given.
+        worker.server_ack(&ack("second", 116));
+        worker.store_message(pending("third", 107), None, None);
+        assert_eq!(stamp(&worker, "third"), 118);
     }
 
     #[test]
