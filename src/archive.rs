@@ -2732,10 +2732,10 @@ impl Archive {
     /// Replaces the local clock's stamp on a message we sent with the time
     /// WhatsApp's server acknowledged it, which incoming messages are stamped
     /// with too, so a reply never sorts above it when this computer's clock is
-    /// ahead. Returns whether the stamp changed.
+    /// ahead. Returns the stamp it replaced, if it changed.
     /// The chat's activity follows: an activity time this message set moves
     /// to the chat's newest message, and later activity stays.
-    pub fn restamp_sent(&self, chat: &str, id: &str, timestamp: i64) -> Result<bool> {
+    pub fn restamp_sent(&self, chat: &str, id: &str, timestamp: i64) -> Result<Option<i64>> {
         let transaction = Batch::begin(&self.connection)?;
         let Some(old) = transaction
             .query_row(
@@ -2746,7 +2746,7 @@ impl Archive {
             )
             .optional()?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         transaction.execute(
             "UPDATE messages SET timestamp = ?3 WHERE chat = ?1 AND id = ?2",
@@ -2760,7 +2760,7 @@ impl Archive {
             params![chat, old, timestamp],
         )?;
         transaction.commit()?;
-        Ok(true)
+        Ok(Some(old))
     }
 
     /// Marks an incoming message as played and returns whether it was not yet.
@@ -5723,12 +5723,12 @@ pub(crate) mod tests {
             ids(archive.messages(chat, None, 10).unwrap()),
             ["reply", "mine"]
         );
-        assert!(archive.restamp_sent(chat, "mine", 140).unwrap());
-        assert!(!archive.restamp_sent(chat, "mine", 140).unwrap());
+        assert_eq!(archive.restamp_sent(chat, "mine", 140).unwrap(), Some(200));
+        assert_eq!(archive.restamp_sent(chat, "mine", 140).unwrap(), None);
         // The chat's activity came from our message and now follows the reply.
         assert_eq!(archive.chat(chat).unwrap().unwrap().last_activity, 150);
         // Only our own messages are restamped.
-        assert!(!archive.restamp_sent(chat, "reply", 100).unwrap());
+        assert_eq!(archive.restamp_sent(chat, "reply", 100).unwrap(), None);
         assert_eq!(
             archive.message(chat, "reply").unwrap().unwrap().timestamp,
             150
