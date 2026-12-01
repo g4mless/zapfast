@@ -81,6 +81,28 @@ pub(super) fn card(
         });
 }
 
+/// Shown in place of the chats while the messages that arrived while we were
+/// away are delivered: until they are in, the chats would show a past that
+/// is still being filled in.
+pub fn catching_up(app: &mut App, ui: &mut egui::Ui) {
+    let locale = app.locale;
+    let tagline = crate::i18n::gettext(locale, "Getting the messages you missed");
+    card(app, ui, "catching-up", &tagline, |app, ui| {
+        let palette = app.palette;
+        theme::indeterminate_bar(ui, palette.accent);
+        ui.add_space(4.0);
+        theme::paragraph(
+            ui,
+            crate::i18n::gettext(
+                locale,
+                "This can take a while after a long time offline. Your chats open when it is done.",
+            ),
+            theme::regular(13.0),
+            palette.secondary,
+        );
+    });
+}
+
 fn body(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;

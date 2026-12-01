@@ -58,6 +58,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         window_chrome(app, ui);
         return;
     }
+    // While the messages from our time away arrive, the chats stay out of
+    // reach: only quitting, closing the window and switching accounts work.
+    if app.offline_drain && app.is_linked() {
+        ctx.input_mut(|input| {
+            if keys::take_quit(input) {
+                app.actions.push(Action::Quit);
+            }
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::W) {
+                app.actions.push(Action::CloseWindow);
+            }
+        });
+        titlebar_strip(app, ui);
+        login::catching_up(app, ui);
+        accounts::corner(app, ctx);
+        overlay::finish(ctx);
+        toasts(app, ctx);
+        focus_ring(app, ctx);
+        announce(app, ctx);
+        window_chrome(app, ui);
+        return;
+    }
     keys::handle(app, ctx);
     history_buttons(app, ctx);
     let main_navigation = app.is_linked()
@@ -1161,6 +1182,56 @@ mod idle_tests {
         // A dialog is not a place, and the buttons stay out of it.
         app.dialog = Some(crate::model::Dialog::NewChat);
         assert!(press(&mut app, egui::PointerButton::Extra1).is_empty());
+    }
+
+    #[test]
+    fn missed_messages_keep_the_chats_out_of_reach_until_they_arrive() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        app.link = LinkStatus::Connected;
+        app.offline_drain = true;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let press = |app: &mut App, key: egui::Key, modifiers: egui::Modifiers| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1180.0, 780.0),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| show(app, ui),
+            );
+            output.textures_delta.clear();
+            std::mem::take(&mut app.actions)
+        };
+        for (key, modifiers) in [
+            (egui::Key::N, egui::Modifiers::COMMAND),
+            (egui::Key::F, egui::Modifiers::COMMAND),
+            (egui::Key::ArrowDown, egui::Modifiers::ALT),
+            (egui::Key::Comma, egui::Modifiers::COMMAND),
+        ] {
+            assert!(
+                press(&mut app, key, modifiers).is_empty(),
+                "{key:?} reached the hidden chats"
+            );
+        }
+        assert!(
+            press(&mut app, egui::Key::Q, egui::Modifiers::COMMAND).contains(&Action::Quit),
+            "quitting still works"
+        );
     }
 
     #[test]

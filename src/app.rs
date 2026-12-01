@@ -4470,6 +4470,7 @@ impl App {
                 }
             }
             Event::SyncProgress(percent) => self.sync_percent = Some(percent),
+            Event::OfflineDrain(draining) => self.offline_drain = draining,
             Event::OlderFetched { chat, more, silent } => {
                 let conversation = self.conversations.entry(chat).or_default();
                 if silent {
@@ -11343,9 +11344,13 @@ impl App {
         }
         let _cursor_style = crate::motion::idle_text_cursor(ui, user_input);
         let locked = self.app_lock.is_locked();
-        // Behind the lock screen nobody is reading; unlocking counts as
-        // coming back to the window.
-        let focused = ctx.input(|input| input.viewport().focused.unwrap_or(true)) && !locked;
+        // Behind the lock screen, or the one shown while missed messages
+        // arrive, nobody is reading; leaving either counts as coming back to
+        // the window.
+        let catching_up = self.offline_drain && self.is_linked();
+        let focused = ctx.input(|input| input.viewport().focused.unwrap_or(true))
+            && !locked
+            && !catching_up;
         let regained_focus = focused && !self.window_focused;
         // Mark messages received while hidden as read on window return.
         if regained_focus

@@ -82,6 +82,10 @@ use crate::privacy::{self, PrivacyChoice, PrivacyKind};
 
 /// Delay after the last history chunk before sync is complete.
 const SYNC_QUIET: Duration = Duration::from_secs(20);
+/// Longest the window waits on the backlog of messages that arrived while
+/// we were away. The server's end marker can go missing, and the reader must
+/// not be kept out of their chats for good.
+const OFFLINE_DRAIN_LIMIT: Duration = Duration::from_secs(3 * 60);
 /// Profile-picture cache lifetime.
 const AVATAR_FRESH: Duration = Duration::from_secs(24 * 60 * 60);
 /// Phone history-request timeout.
@@ -1017,6 +1021,7 @@ pub async fn run(
         qr: None,
         syncing: false,
         sync_deadline: None,
+        offline_drain: None,
         group_info_requested: HashSet::new(),
         leave_generation: HashMap::new(),
         subject_generation: HashMap::new(),
@@ -1177,6 +1182,7 @@ pub async fn run(
             }
             _ = tick.tick() => {
                 worker.watch_link();
+                worker.expire_offline_drain(Instant::now());
                 worker.reveal_unconfirmed_after_grace();
                 worker.settle_presence();
                 worker.refresh_legacy_preferences();
@@ -1561,6 +1567,9 @@ struct Worker {
     qr: Option<String>,
     syncing: bool,
     sync_deadline: Option<Instant>,
+    /// When the server announced a backlog of stanzas that arrived while we
+    /// were away, until it says the backlog is delivered.
+    offline_drain: Option<Instant>,
     /// Groups queued or already requested. Queries are rate-limited.
     group_info_requested: HashSet<String>,
     /// Pending group metadata queue.
@@ -2499,6 +2508,11 @@ impl Worker {
                     blocks_changed |= self.blocklist.ids.take().is_some();
                 }
             }
+            // A drain cut short by a lost link starts over, with a new
+            // preview, once the link is back.
+            if !matches!(status, LinkStatus::Connected | LinkStatus::Connecting) {
+                self.set_offline_drain(false);
+            }
             self.status = status.clone();
             self.emit(Event::Link(status));
             if blocks_changed {
@@ -2570,6 +2584,25 @@ impl Worker {
         if self.syncing != syncing {
             self.syncing = syncing;
             self.emit(Event::Syncing(syncing));
+        }
+    }
+
+    /// Starts or ends the wait on the offline backlog, telling the window.
+    fn set_offline_drain(&mut self, draining: bool) {
+        if self.offline_drain.is_some() != draining {
+            self.offline_drain = draining.then(Instant::now);
+            self.emit(Event::OfflineDrain(draining));
+        }
+    }
+
+    /// Lets the window go once a backlog has taken longer than any should.
+    fn expire_offline_drain(&mut self, now: Instant) {
+        if self
+            .offline_drain
+            .is_some_and(|started| now.saturating_duration_since(started) >= OFFLINE_DRAIN_LIMIT)
+        {
+            log::warn!("offline backlog not finished in time, showing the chats");
+            self.set_offline_drain(false);
         }
     }
 
@@ -4680,7 +4713,22 @@ impl Worker {
                 self.emit(self.me_event());
                 self.push_name_synced();
             }
-            E::OfflineSyncCompleted(_) => self.emit_chats(),
+            E::OfflineSyncPreview(preview) => {
+                log::info!("offline backlog: {} stanzas", preview.total);
+                self.set_offline_drain(preview.total > 0);
+            }
+            E::OfflineSyncCompleted(_) => {
+                self.set_offline_drain(false);
+                self.emit_chats();
+            }
+            E::OfflineSyncInterrupted(interrupted) => {
+                log::info!(
+                    "offline backlog interrupted after {} of {} stanzas",
+                    interrupted.delivered,
+                    interrupted.total
+                );
+                self.set_offline_drain(false);
+            }
             E::ServerAck(ack) => self.server_ack(ack),
             _ => {}
         }
@@ -17650,6 +17698,38 @@ mod tests {
     }
 
     #[test]
+    fn the_offline_backlog_wait_ends_on_a_lost_link_or_after_its_limit() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        let drains = |events: &std::sync::mpsc::Receiver<Event>| -> Vec<bool> {
+            events
+                .try_iter()
+                .filter_map(|event| match event {
+                    Event::OfflineDrain(draining) => Some(draining),
+                    _ => None,
+                })
+                .collect()
+        };
+        worker.set_offline_drain(true);
+        worker.set_offline_drain(true);
+        assert_eq!(drains(&events), [true], "told once");
+        // Reconnecting keeps the wait: the preview may come before the link.
+        worker.set_status(LinkStatus::Connecting);
+        assert_eq!(drains(&events), [] as [bool; 0]);
+        worker.set_status(LinkStatus::Disconnected {
+            reason: "fixture".to_owned(),
+        });
+        assert_eq!(drains(&events), [false], "a lost link ends it");
+        worker.set_status(LinkStatus::Connected);
+        worker.set_offline_drain(true);
+        let started = worker.offline_drain.unwrap();
+        worker.expire_offline_drain(started + OFFLINE_DRAIN_LIMIT / 2);
+        assert!(worker.offline_drain.is_some());
+        worker.expire_offline_drain(started + OFFLINE_DRAIN_LIMIT);
+        assert!(worker.offline_drain.is_none());
+        assert_eq!(drains(&events), [true, false]);
+    }
+
+    #[test]
     fn failed_privacy_recovery_shows_known_state_and_keeps_retrying() {
         let (mut worker, events, _, _) = receipt_tests::worker();
         const PEER: &str = "fixture@s.whatsapp.net";
@@ -20659,6 +20739,7 @@ mod receipt_tests {
             qr: None,
             syncing: false,
             sync_deadline: None,
+            offline_drain: None,
             group_info_requested: HashSet::new(),
             leave_generation: HashMap::new(),
             subject_generation: HashMap::new(),

@@ -16,6 +16,13 @@ ZapFast reconnects by itself after a lost connection, within about five
 seconds once it notices. Text refused while offline goes back to its chat's
 composer, unless that chat already has other text there.
 
+After a long time offline, WhatsApp first delivers the messages you missed.
+Until it has, ZapFast shows **Getting the messages you missed** with a moving
+bar in place of your chats, so they do not open half filled in. You can
+still quit, close the window, or switch to another account. If WhatsApp has
+not finished after three minutes, the chats open anyway and the rest arrives
+as they are shown.
+
 Enter sends and Shift+Enter adds a line. Turn off **Enter sends** in Settings
 to make Enter add a line and send with Ctrl+Enter (Command+Enter on macOS).
 After five seconds without input, the text cursor stays visible without

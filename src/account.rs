@@ -28,6 +28,8 @@ pub struct Account {
     pub link: LinkStatus,
     pub syncing: bool,
     pub sync_percent: Option<u32>,
+    /// The backlog of messages from while we were away is still arriving.
+    pub offline_drain: bool,
     pub me: Option<String>,
     pub me_lid: Option<String>,
     pub me_name: Option<String>,
@@ -177,6 +179,7 @@ impl Account {
             link: LinkStatus::Starting,
             syncing: false,
             sync_percent: None,
+            offline_drain: false,
             me: None,
             me_lid: None,
             me_name: None,

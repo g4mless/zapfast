@@ -1336,6 +1336,34 @@ pub fn paint_spinner(ui: &egui::Ui, rect: egui::Rect, size: f32, color: Color32)
         .add(egui::Shape::line(points, Stroke::new(2.0, color)));
 }
 
+/// A bar across the available width with a segment sweeping along it, for
+/// work whose length is unknown.
+pub fn indeterminate_bar(ui: &mut egui::Ui, color: Color32) -> Response {
+    let height = 4.0;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    crate::motion::request_frame_after(ui.ctx(), std::time::Duration::from_millis(16));
+    let radius = height / 2.0;
+    ui.painter()
+        .rect_filled(rect, radius, color.gamma_multiply(0.25));
+    // One pass every 1.6 s: a third of the width enters at the left and
+    // leaves at the right, clipped to the track.
+    let phase = (ui.input(|input| input.time) / 1.6).fract() as f32;
+    let segment = rect.width() / 3.0;
+    let left = rect.left() - segment + phase * (rect.width() + segment);
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(left.max(rect.left()), rect.top()),
+        egui::pos2((left + segment).min(rect.right()), rect.bottom()),
+    );
+    if bar.width() > 0.0 {
+        ui.painter().rect_filled(bar, radius, color);
+    }
+    response
+}
+
 /// A ring filled to `fraction` of the way round, or a spinner while how far
 /// it has got is unknown.
 pub fn paint_progress(

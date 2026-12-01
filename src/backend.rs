@@ -1458,6 +1458,9 @@ pub enum Event {
     Syncing(bool),
     /// Reported history-sync percentage.
     SyncProgress(u32),
+    /// Whether the messages that arrived while we were away are still being
+    /// delivered. The window keeps the chats out of reach meanwhile.
+    OfflineDrain(bool),
     /// Phone-history result. `more` indicates whether another request may help.
     /// `silent` marks a background page the reader did not ask for, which must
     /// not count against the phone's answers.

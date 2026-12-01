@@ -2254,6 +2254,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "locked-setup" => app.dialog = Some(crate::model::Dialog::UnlockLockedChats),
             // The app lock's screen, over the sample chats it hides.
             "app-lock" => app_lock_sample(app),
+            // The screen over the sample chats while missed messages arrive.
+            "catching-up" => app.offline_drain = true,
             "app-lock-wrong" => {
                 app_lock_sample(app);
                 // Enough wrong tries for an eight-second wait.
@@ -9434,6 +9436,7 @@ mod tests {
             "app-lock-forgot",
             "app-lock-settings",
             "app-lock-setup",
+            "catching-up",
             "new-chat",
             "new-group",
             "new-group-name",
@@ -9795,6 +9798,7 @@ mod tests {
             ("archived,nosidebar", wide),
             ("locked-open", wide),
             ("app-lock", wide),
+            ("catching-up", wide),
             ("login", wide),
             ("offline", wide),
             ("offline,empty", wide),
