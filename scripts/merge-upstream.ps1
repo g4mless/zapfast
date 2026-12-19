@@ -1,20 +1,24 @@
 <#
 .SYNOPSIS
 Merges crmne/zapfast's main into the current branch, leaving out what upstream
-changed in the calling code this fork removed.
+changed in the code this fork removed: calling code, status updates and
+communities.
 
 .DESCRIPTION
-This fork places and answers no calls; it keeps only their history. A merge
-from upstream would bring the removed calling code back or conflict over it.
-This script starts the merge without committing, then:
+This fork places and answers no calls; it keeps only their history. It also
+does not take the status updates or communities pages. A merge from upstream
+would bring the removed code back or conflict over it. This script starts the
+merge without committing, then:
 
-- keeps every file of the removed calling code removed, whatever upstream did
-  to it, and removes calling files upstream added (by name);
+- keeps every file of the removed code removed, whatever upstream did to it,
+  and removes calling files upstream added (by name); src/camera.rs stays,
+  since the composer takes photos with it;
 - keeps this fork's own version of the call files it rewrote, and saves what
   upstream changed in them to .git/upstream-call-changes.diff for review,
   since a fix to call history may be in there;
 - lists the conflicts left in shared files (app.rs, worker.rs and the like),
-  which need a hand: keep this fork's side where it is calling code.
+  which need a hand: keep this fork's side where it is calling, status or
+  communities code.
 
 Nothing is committed unless -Commit is given and no conflict is left.
 
@@ -37,24 +41,33 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# The script handles git's non-zero exits itself (a conflicting merge,
+# git diff --quiet, git grep finding nothing); do not let PowerShell
+# turn them into terminating errors.
+$PSNativeCommandUseErrorActionPreference = $false
 
-# The calling code this fork removed. A directory covers everything under it.
+# The calling code this fork removed, plus the status updates and
+# communities pages this fork does not take. A directory covers everything
+# under it. src/camera.rs stays: upstream's viewfinder takes photos with it
+# from the composer, which is not calling code.
 $Removed = @(
     'examples/aec_replay.rs',
     'src/call_audio.rs',
     'src/call_audio',
     'src/call_diag.rs',
     'src/call_tones.rs',
-    'src/camera.rs',
     'src/video_rate.rs',
     'src/ui/call.rs',
     'src/ui/call',
     'src/demo/tour/calls.rs',
-    'src/demo/tour/feeds.rs'
+    'src/demo/tour/feeds.rs',
+    'src/ui/updates.rs',
+    'src/ui/communities.rs',
+    'src/backend/worker/statuses.rs'
 )
 
 # New upstream files whose names say they are calling code.
-$CallingNames = '^(src/call_[^/]+|src/call_audio/.+|src/camera[^/]*|src/video_rate[^/]*|src/ui/call(\.rs|/.+)|src/demo/tour/(calls|feeds)[^/]*|examples/aec[^/]*)$'
+$CallingNames = '^(src/call_[^/]+|src/call_audio/.+|src/video_rate[^/]*|src/ui/call(\.rs|/.+)|src/demo/tour/(calls|feeds)[^/]*|examples/aec[^/]*)$'
 
 # Call files this fork rewrote around call history: ours wins.
 $Ours = @(
@@ -64,16 +77,23 @@ $Ours = @(
     'src/ui/calls.rs'
 )
 
-# Names of removed calling code, to warn about if the merge brings them back.
-$Leftovers = 'call_audio|call_tones|call_diag|video_rate|camera::|ui::call::|CallUpdate|CallPhase|Action::(StartCall|StartVideoCall|AnswerCall|DeclineCall|HangupCall)|Command::(StartCall|AnswerCall|DeclineCall|HangupCall|JoinCallLink)|Event::(Call|CallVideo|CallDevices)\b|group_calls_enabled'
+# Names of removed code, to warn about if the merge brings them back into
+# shared files: calling code, and the status and communities pages.
+$Leftovers = 'call_audio|call_tones|call_diag|video_rate|ui::call::|CallUpdate|CallPhase|Action::(StartCall|StartVideoCall|AnswerCall|DeclineCall|HangupCall)|Command::(StartCall|AnswerCall|DeclineCall|HangupCall|JoinCallLink)|Event::(Call|CallVideo|CallDevices)\b|group_calls_enabled|status_viewer|status_composing|status_background|selected_community|ui::(updates|communities)|super::(updates|communities)::|mod statuses|statuses::|Page::(Updates|Communities)'
 
-function Git {
-    & git @args
+# Not named Git: PowerShell names are case-insensitive, so a Git function
+# would shadow git.exe for every plain `git` call below, recurse into
+# itself, and throw on the non-zero exits the script handles itself
+# (a conflicting merge, git diff --quiet, git grep finding nothing).
+function Invoke-Git {
+    & git.exe @args
     if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') failed ($LASTEXITCODE)" }
 }
 
 function Lines($text) {
-    @($text -split "`r?`n" | Where-Object { $_ -ne '' })
+    # The comma keeps a one-line result an array: unrolled to a string,
+    # [0] would take its first character (the C of the checkout path).
+    ,@($text -split "`r?`n" | Where-Object { $_ -ne '' })
 }
 
 Set-Location (Lines (& git rev-parse --show-toplevel))[0]
@@ -91,7 +111,7 @@ if ((Lines (& git status --porcelain)).Count -gt 0) {
 if (-not $NoFetch) {
     $remote = $Upstream.Split('/')[0]
     Write-Host "Fetching $remote..."
-    Git fetch $remote
+    Invoke-Git fetch $remote
 }
 
 $base = (Lines (& git merge-base HEAD $Upstream))[0]
@@ -131,7 +151,7 @@ $review = Join-Path $gitDir 'upstream-call-changes.diff'
 foreach ($path in $Ours) {
     & git diff --quiet $base $Upstream -- $path
     if ($LASTEXITCODE -ne 0) {
-        Git checkout HEAD -- $path
+        Invoke-Git checkout HEAD -- $path
         $kept += $path
     }
 }
@@ -173,7 +193,7 @@ if ($conflicts.Count -gt 0) {
 }
 
 if ($Commit) {
-    Git commit --no-edit
+    Invoke-Git commit --no-edit
     Write-Host 'Merged and committed. Build and run the checks before pushing.'
 } else {
     Write-Host ''
