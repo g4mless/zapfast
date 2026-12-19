@@ -1519,7 +1519,7 @@ mod tests {
         player.attach(&new_ctx);
         let session = player.session.as_ref().unwrap();
         let texture = session.texture.as_ref().expect("frame reuploaded");
-        assert_eq!(texture.size(), image.size);
+        assert_eq!(texture.resolution(), image.resolution());
         assert_eq!(session.last_frame.as_deref(), Some(&image));
         assert!(new_ctx.tex_manager().read().meta(texture.id()).is_some());
     }
@@ -1955,7 +1955,7 @@ mod tests {
         let Some(Delivery::Frame(_, image)) = deliveries.get(1) else {
             panic!("expected a frame");
         };
-        assert_eq!(image.size, [320, 180]);
+        assert_eq!(image.resolution(), [320, 180]);
     }
 
     #[test]
@@ -1993,18 +1993,61 @@ mod tests {
         let black = egui::Color32::from_rgb(0, 0, 0);
         let white = egui::Color32::from_rgb(255, 255, 255);
         let full = convert(&planes, (4, 2), 0);
-        assert_eq!(full.size, [4, 2]);
-        assert_eq!(full.pixels[..4], [black, black, white, white]);
+        assert_eq!(full.resolution(), [4, 2]);
+        assert_eq!(full.pixels()[..4], [black, black, white, white]);
         let half = convert(&planes, (2, 1), 0);
-        assert_eq!(half.pixels, [black, white]);
+        assert_eq!(half.pixels(), [black, white]);
         // A quarter turn clockwise puts the left half on top.
         let turned = convert(&planes, (2, 1), 1);
-        assert_eq!(turned.size, [1, 2]);
-        assert_eq!(turned.pixels, [black, white]);
+        assert_eq!(turned.resolution(), [1, 2]);
+        assert_eq!(turned.pixels(), [black, white]);
         let upside_down = convert(&planes, (2, 1), 2);
-        assert_eq!(upside_down.pixels, [white, black]);
+        assert_eq!(upside_down.pixels(), [white, black]);
         let back = convert(&planes, (2, 1), 3);
-        assert_eq!(back.pixels, [white, black]);
+        assert_eq!(back.pixels(), [white, black]);
+    }
+
+    #[test]
+    fn a_peer_orientation_turns_the_picture_upright() {
+        // The low two bits are the rotation; the keyframe flag rides in a higher bit.
+        assert_eq!(orientation_turns(0), 0);
+        assert_eq!(orientation_turns(1), 3);
+        assert_eq!(orientation_turns(2), 2);
+        assert_eq!(orientation_turns(3), 1);
+        assert_eq!(orientation_turns(0x08 | 1), 3);
+
+        // A four by two picture, dark on the left. A peer whose device orientation is one quarter
+        // turn counter-clockwise has sent it rotated, so it must be turned back the same amount:
+        // the picture comes out portrait, two wide by four tall, with the half that was on the
+        // right now on top.
+        let y = [16, 16, 235, 235, 16, 16, 235, 235];
+        let chroma = [128, 128];
+        let planes = Planes {
+            y: &y,
+            u: &chroma,
+            v: &chroma,
+            strides: (4, 2, 2),
+            size: (4, 2),
+        };
+        let black = egui::Color32::from_rgb(0, 0, 0);
+        let white = egui::Color32::from_rgb(255, 255, 255);
+        let upright = convert(&planes, (4, 2), orientation_turns(1));
+        assert_eq!(
+            upright.resolution(),
+            [2, 4],
+            "the sides swap, so a portrait stays portrait"
+        );
+        assert_eq!(
+            upright.pixels(),
+            [white, white, white, white, black, black, black, black]
+        );
+        // An upright frame is left alone, and a half turn swaps the halves without reshaping.
+        let alone = convert(&planes, (4, 2), orientation_turns(0));
+        assert_eq!(alone.resolution(), [4, 2]);
+        assert_eq!(alone.pixels()[..4], [black, black, white, white]);
+        let halves = convert(&planes, (4, 2), orientation_turns(2));
+        assert_eq!(halves.resolution(), [4, 2]);
+        assert_eq!(halves.pixels()[..4], [white, white, black, black]);
     }
 
     #[test]

@@ -502,6 +502,7 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
         && ui.input_mut(|input| super::keys::take_plain(input, egui::Key::Enter));
     let search = super::widgets::search_field(
         ui,
+        app.locale,
         &palette,
         field,
         &mut app.new_chat_search,
@@ -683,10 +684,11 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
     let width = ui.available_width();
     let search = super::widgets::search_field(
         ui,
+        app.locale,
         &palette,
         egui::Id::unique("forward-search"),
         &mut app.forward_search,
-        "Search chats",
+        crate::i18n::gettext(app.locale, "Search chats").as_ref(),
         width,
     );
     if ui.memory(|memory| memory.focused().is_none()) {
@@ -795,7 +797,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
             if chats.is_empty() {
                 theme::text(
                     ui,
-                    "No writable chats found",
+                    crate::i18n::gettext(app.locale, "No writable chats found"),
                     theme::regular(13.5),
                     palette.secondary,
                 );
@@ -1007,6 +1009,7 @@ fn shortcut_row(
 
 fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
+    let locale = app.locale;
     title(
         ui,
         app,
@@ -1049,7 +1052,13 @@ fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
                             ui.set_width(column);
                             ui.spacing_mut().item_spacing = vec2(18.0, 8.0);
                             for (keys, what) in rows {
-                                shortcut_row(ui, &palette, keys_width, keys, what);
+                                shortcut_row(
+                                    ui,
+                                    &palette,
+                                    keys_width,
+                                    keys,
+                                    &super::keys::does(locale, what),
+                                );
                             }
                         },
                     );
@@ -1088,7 +1097,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         ui,
         crate::i18n::gettext(
             app.locale,
-            "A native WhatsApp client written in Rust with egui. It connects through whatsapp-rust. Messages are end-to-end encrypted on this device.",
+            "A native WhatsApp client built with Rust, egui, fastframe and whatsapp-rust. Messages are end-to-end encrypted on this device.",
         ),
         theme::regular(13.0),
         palette.text,
@@ -1114,6 +1123,11 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         {
             app.actions
                 .push(Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned()));
+        }
+        theme::text(ui, "·", theme::regular(13.0), palette.dim);
+        if theme::link(ui, "fastframe", theme::medium(13.0), palette.link).clicked() {
+            app.actions
+                .push(Action::OpenUrl("https://fastframe.dev".to_owned()));
         }
         theme::text(ui, "·", theme::regular(13.0), palette.dim);
         if theme::link(ui, "whatsapp-rust", theme::medium(13.0), palette.link).clicked() {
@@ -1193,7 +1207,7 @@ fn join_group(app: &mut App, ui: &mut egui::Ui) {
         InviteState::Loading => {
             title(ui, app, &crate::i18n::gettext(app.locale, "Group invite"));
             ui.horizontal(|ui| {
-                crate::motion::egui_spinner(ui);
+                theme::spinner(ui, 16.0, palette.accent);
                 ui.label(
                     egui::RichText::new(crate::i18n::gettext(app.locale, "Looking up the group…"))
                         .color(palette.secondary),
@@ -1422,7 +1436,7 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     }
     if draft.transparent {
         ui.horizontal(|ui| {
-            super::widgets::switch(ui, &palette, &mut draft.keep_transparent);
+            super::widgets::switch(ui, &mut draft.keep_transparent);
             theme::text(
                 ui,
                 crate::i18n::gettext(locale, "Keep the transparent background"),
@@ -2048,7 +2062,9 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
         .inner;
     // A leading plus, spaces, hyphens and brackets are formatting; anything
     // else (an extension, a letter) would change the number, so it is refused.
-    let digits = crate::util::international_phone(&app.new_contact_phone).unwrap_or_default();
+    let digits =
+        crate::util::international_phone_with_default(&app.new_contact_phone, app.home_region())
+            .unwrap_or_default();
     let ready = !digits.is_empty() && !app.new_contact_pending;
     let named = !app.new_contact_name.trim().is_empty() || !app.new_contact_last.trim().is_empty();
     let submitted =
@@ -2118,14 +2134,14 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
             // Enter saves a named contact or opens an unnamed chat.
             if ready && (save || (submitted && named)) {
                 app.actions.push(Action::NewContact {
-                    phone: digits.clone(),
+                    phone: app.new_contact_phone.clone(),
                     first: app.new_contact_name.trim().to_owned(),
                     last: app.new_contact_last.trim().to_owned(),
                     to_phone,
                 });
             } else if ready && (message || submitted) {
                 app.actions.push(Action::NewContact {
-                    phone: digits.clone(),
+                    phone: app.new_contact_phone.clone(),
                     first: String::new(),
                     last: String::new(),
                     to_phone: None,

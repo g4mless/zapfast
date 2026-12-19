@@ -553,6 +553,12 @@ pub fn is_number_only(name: &str) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '(' | ')' | '-' | '\u{2219}'))
 }
 
+/// Whether `id` is an AI bot's chat (Meta AI, or an agent such as Muse).
+pub fn is_bot(id: &str) -> bool {
+    id.rsplit_once('@')
+        .is_some_and(|(_, server)| server == "bot")
+}
+
 /// Extracts digits from a `<phone>@s.whatsapp.net` id.
 pub fn phone_of(id: &str) -> Option<&str> {
     let (user, server) = id.split_once('@')?;
@@ -829,6 +835,10 @@ pub enum Content {
     Sticker {
         media: Media,
         animated: bool,
+        /// The sound of an audio sticker. Its download keys stay in the
+        /// raw message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio: Option<Motion>,
     },
     /// A WhatsApp sticker pack shared in a chat. Its stickers download when
     /// someone opens it.
@@ -1112,8 +1122,55 @@ impl Default for PollDraft {
     }
 }
 
+/// Why a poll draft is not ready to be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollRefusal {
+    /// The question is empty or too long.
+    Question,
+    /// There are not enough answers, or one is empty or too long.
+    Answers,
+    /// Two answers are the same.
+    SameAnswers,
+}
+
+impl PollRefusal {
+    /// The refusal in `locale`. Literal calls, so xgettext extracts each.
+    pub fn said(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Question => {
+                crate::i18n::gettext(locale, "Enter a question of up to 255 characters.")
+            }
+            Self::Answers => {
+                crate::i18n::gettext(locale, "Add 2–12 answers, each with 1–100 characters.")
+            }
+            Self::SameAnswers => crate::i18n::gettext(locale, "Each answer must be different."),
+        }
+    }
+
+    /// The refusal whose text, as the worker sends it back, is `written`.
+    pub fn of_text(
+        locale: crate::i18n::Locale,
+        written: &str,
+    ) -> Option<std::borrow::Cow<'static, str>> {
+        [Self::Question, Self::Answers, Self::SameAnswers]
+            .into_iter()
+            .find(|refusal| refusal.to_string() == written)
+            .map(|refusal| refusal.said(locale))
+    }
+}
+
+impl std::fmt::Display for PollRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Question => "Enter a question of up to 255 characters.",
+            Self::Answers => "Add 2–12 answers, each with 1–100 characters.",
+            Self::SameAnswers => "Each answer must be different.",
+        })
+    }
+}
+
 impl PollDraft {
-    pub fn validated(&self) -> Result<Self, &'static str> {
+    pub fn validated(&self) -> Result<Self, PollRefusal> {
         let question = self.question.trim().to_owned();
         let options: Vec<String> = self
             .options
@@ -1121,18 +1178,18 @@ impl PollDraft {
             .map(|option| option.trim().to_owned())
             .collect();
         if question.is_empty() || question.chars().count() > 255 {
-            return Err("Enter a question of up to 255 characters.");
+            return Err(PollRefusal::Question);
         }
         if !(2..=12).contains(&options.len())
             || options
                 .iter()
                 .any(|option| option.is_empty() || option.chars().count() > 100)
         {
-            return Err("Add 2–12 answers, each with 1–100 characters.");
+            return Err(PollRefusal::Answers);
         }
         let mut unique = std::collections::HashSet::new();
         if options.iter().any(|option| !unique.insert(option)) {
-            return Err("Each answer must be different.");
+            return Err(PollRefusal::SameAnswers);
         }
         Ok(Self {
             question,
@@ -1172,6 +1229,11 @@ pub struct MediaItem {
     pub path: Option<std::path::PathBuf>,
     /// The stored thumbnail, drawn instead of decoding the file.
     pub thumbnail: Option<Vec<u8>>,
+    /// The message's sender, carried so the viewer's header can name them
+    /// even when the message is no longer loaded in memory.
+    pub sender: String,
+    /// Group sender's push name at receipt time, if any.
+    pub sender_name: Option<String>,
 }
 
 impl MediaItem {
@@ -1190,6 +1252,8 @@ impl MediaItem {
         content: &Content,
         thumbnail: Option<&[u8]>,
         exists: impl Fn(&Path) -> bool,
+        sender: &str,
+        sender_name: Option<&str>,
     ) -> Vec<MediaItem> {
         let item = |card, video, path, thumbnail: Option<&[u8]>| MediaItem {
             id: id.to_owned(),
@@ -1198,6 +1262,8 @@ impl MediaItem {
             video,
             path,
             thumbnail: thumbnail.map(<[u8]>::to_vec),
+            sender: sender.to_owned(),
+            sender_name: sender_name.map(str::to_owned),
         };
         if let Some(kind) = content.gallery_kind() {
             let path = content
@@ -1248,6 +1314,8 @@ impl MediaItem {
             &message.content,
             message.thumbnail.as_deref(),
             Path::is_file,
+            &message.sender,
+            message.sender_name.as_deref(),
         )
     }
 }
@@ -1277,16 +1345,17 @@ impl Content {
     }
 
     /// The first line of the text the archive search looks at that contains
-    /// `query`, trimmed, or `None` when no line has it.
+    /// `query`, trimmed, or `None` when no line has it. Case and accents do
+    /// not matter, as in the archive's search.
     pub fn text_matching(&self, query: &str) -> Option<String> {
-        let needle = query.trim().to_lowercase();
+        let needle = crate::util::search_key(query.trim());
         if needle.is_empty() {
             return None;
         }
         self.searchable_fields()
             .into_iter()
             .flat_map(str::lines)
-            .find(|line| line.to_lowercase().contains(&needle))
+            .find(|line| crate::util::search_key(line).contains(&needle))
             .map(|line| line.trim().to_owned())
     }
 
@@ -1382,6 +1451,10 @@ impl Content {
         if let Self::DisappearingTimer { seconds } = self {
             return disappearing_summary(locale, *seconds);
         }
+        if let Self::Unsupported { what } = self {
+            let summary = format!("Unsupported message ({})", unsupported_kind(locale, what));
+            return localized_summary(locale, &summary).into_owned();
+        }
         let summary = self.summary();
         if self.labelled() {
             localized_summary(locale, &summary).into_owned()
@@ -1392,7 +1465,10 @@ impl Content {
 
     /// [`Self::full_summary`] with its content label in `locale`.
     pub fn full_summary_in(&self, locale: crate::i18n::Locale) -> String {
-        if matches!(self, Self::DisappearingTimer { .. }) {
+        if matches!(
+            self,
+            Self::DisappearingTimer { .. } | Self::Unsupported { .. }
+        ) {
             return self.summary_in(locale);
         }
         let summary = self.full_summary();
@@ -1553,9 +1629,34 @@ impl Content {
         }
     }
 
+    /// An audio sticker's sound, when this is one.
+    pub fn sticker_audio(&self) -> Option<&Motion> {
+        match self {
+            Self::Sticker { audio, .. } => audio.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Keeps the sound file `old`, another copy of this audio sticker,
+    /// downloaded where this copy has none.
+    fn keep_sticker_audio(&mut self, old: &Content) {
+        if let (
+            Self::Sticker {
+                audio: Some(new), ..
+            },
+            Some(old),
+        ) = (&mut *self, old.sticker_audio())
+            && new.path.is_none()
+        {
+            new.path = old.path.clone();
+        }
+    }
+
     /// Carries downloaded file paths over from `old` when rederiving content
-    /// from the raw protobuf: the main attachment and each carousel card's image.
+    /// from the raw protobuf: the main attachment, a motion photo's clip, an
+    /// audio sticker's sound and each carousel card's image.
     pub fn keep_local_paths(&mut self, old: &Content) {
+        self.keep_sticker_audio(old);
         if let (Some(new), Some(old)) = (self.media_mut(), old.media()) {
             new.path = old.path.clone();
         }
@@ -1589,6 +1690,7 @@ impl Content {
     /// downloaded where this copy has none: the attachment, a motion photo's
     /// clip, and each carousel card's image. A file this copy has stays.
     pub fn fill_local_paths(&mut self, other: &Content) {
+        self.keep_sticker_audio(other);
         if let (Some(new), Some(old)) = (self.media_mut(), other.media())
             && new.path.is_none()
         {
@@ -1642,6 +1744,10 @@ impl Content {
         match self {
             Self::Image {
                 motion: Some(motion),
+                ..
+            }
+            | Self::Sticker {
+                audio: Some(motion),
                 ..
             } => forget(&mut motion.path, &mut motion.state),
             Self::Interactive {
@@ -1781,9 +1887,30 @@ fn disappearing_summary(locale: crate::i18n::Locale, seconds: u32) -> String {
         .unwrap_or_else(|| crate::i18n::gettext(locale, "Disappearing messages").into_owned())
 }
 
+/// What stands in for a message this device could not open, said in `locale`.
+/// The worker files the kind as a word, or a placeholder as its whole
+/// sentence; a word a later build files is shown as it is.
+pub fn unsupported_kind(locale: crate::i18n::Locale, what: &str) -> std::borrow::Cow<'_, str> {
+    match what {
+        "group invite" => crate::i18n::pgettext(locale, "unsupported message", "group invite"),
+        "event" => crate::i18n::pgettext(locale, "unsupported message", "event"),
+        "product" => crate::i18n::pgettext(locale, "unsupported message", "product"),
+        "payment" => crate::i18n::pgettext(locale, "unsupported message", "payment"),
+        "call" => crate::i18n::pgettext(locale, "unsupported message", "call"),
+        "message" => crate::i18n::pgettext(locale, "unsupported message", "message"),
+        "Waiting for this message. Open WhatsApp on your phone" => crate::i18n::gettext(
+            locale,
+            "Waiting for this message. Open WhatsApp on your phone",
+        ),
+        "edited message" => crate::i18n::gettext(locale, "edited message"),
+        other => std::borrow::Cow::Borrowed(other),
+    }
+}
+
 /// `summary` with the content label it starts with, such as "Photo" or
 /// "Voice message", in `locale`. What follows the label (a caption, a file
-/// name, a length) stays as it is. A summary of text must not come here: a
+/// name, a length) stays as it is, except the kind of an unsupported message,
+/// which is said in the language too. A summary of text must not come here: a
 /// message that reads "Location: home" is the sender's words.
 pub fn localized_summary(locale: crate::i18n::Locale, summary: &str) -> std::borrow::Cow<'_, str> {
     // The longest label that fits, so "Video message" is not read as "Video".
@@ -1798,11 +1925,25 @@ pub fn localized_summary(locale: crate::i18n::Locale, summary: &str) -> std::bor
     let Some(label) = label else {
         return std::borrow::Cow::Borrowed(summary);
     };
+    let rest = &summary[label.len()..];
     let translated = summary_label(locale, label);
-    if translated == label {
+    // The kind of an unsupported message is the worker's word, as its label
+    // is, so a stored preview or quote says it in the language too.
+    let kind = (label == "Unsupported message")
+        .then(|| {
+            rest.strip_prefix(" (")
+                .and_then(|kind| kind.strip_suffix(')'))
+        })
+        .flatten()
+        .map(|kind| (kind, unsupported_kind(locale, kind)));
+    if translated == label && kind.as_ref().is_none_or(|(kind, said)| said == kind) {
         return std::borrow::Cow::Borrowed(summary);
     }
-    std::borrow::Cow::Owned(format!("{translated}{}", &summary[label.len()..]))
+    let rest = match kind {
+        Some((_, said)) => format!(" ({said})"),
+        None => rest.to_owned(),
+    };
+    std::borrow::Cow::Owned(format!("{translated}{rest}"))
 }
 
 /// `label: caption` with the caption whole, for a row that wraps it.
@@ -1848,7 +1989,8 @@ impl Media {
     }
 }
 
-/// A motion photo's clip. Its download keys stay in the archive.
+/// A second file a message plays on request: a motion photo's clip or an
+/// audio sticker's sound. Its download keys stay in the archive.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Motion {
     /// Decrypted downloaded file.
@@ -2470,6 +2612,8 @@ pub enum InfoView {
     Media(MediaTab),
     /// A group's permissions, for its admins.
     Permissions,
+    /// Every member of a group, with a search over them.
+    Members,
 }
 
 /// The info panel beside the conversation. It can show a member of the open
@@ -2940,6 +3084,11 @@ pub enum Action {
     /// takes it, and says so when neither works.
     OpenLog(PathBuf),
     OpenFolder(PathBuf),
+    ShowFileInFolder {
+        chat: ChatId,
+        message: String,
+        path: PathBuf,
+    },
     /// Saves a copy of a downloaded attachment where the person chooses.
     ExportChat {
         chat: ChatId,
@@ -3025,6 +3174,13 @@ pub enum Action {
     Attach {
         documents: bool,
     },
+    /// Opens the camera to take a photo for the open chat.
+    OpenCamera,
+    /// Closes the camera without taking a photo.
+    CloseCamera,
+    /// Stages the camera's current frame as a photo and opens the cropper
+    /// on it, closing the camera.
+    TakePhoto,
     /// Opens or closes the composer tools menu.
     SetComposerTools(bool),
     SendFiles(Vec<PathBuf>),
@@ -3132,6 +3288,20 @@ pub enum Action {
         start: usize,
         end: usize,
     },
+    /// Copies the composer's selected character range.
+    CopyComposer {
+        start: usize,
+        end: usize,
+    },
+    /// Copies and removes the composer's selected character range.
+    CutComposer {
+        start: usize,
+        end: usize,
+    },
+    /// Selects the composer's whole draft.
+    SelectComposerAll,
+    /// Pastes the clipboard into the composer through the keyboard path.
+    PasteComposer,
     /// Fetches one GIF result's animated preview when its tile shows.
     FetchGifAnimation {
         id: String,
@@ -3193,6 +3363,14 @@ pub enum Action {
     ShowArchived(bool),
     /// Shows or hides the starred messages in the left panel.
     ToggleStarred,
+    /// Shows or leaves the unread chats of every account, in the left panel.
+    ShowAllUnread(bool),
+    /// Opens a chat listed among every account's unread ones, in its own
+    /// account.
+    OpenUnreadIn {
+        account: AccountId,
+        chat: ChatId,
+    },
     /// Mutes (`true`) or unmutes every followed channel.
     MuteAllChannels(bool),
     /// Joins the group of the invite being previewed.
@@ -3256,6 +3434,9 @@ pub enum Action {
     MessageCursor(crate::ui::list_nav::Step),
     /// Gives the open chat's message list keyboard focus.
     FocusMessages,
+    /// Makes a clicked message the open chat's current message and gives
+    /// the list focus, without the ring a keyboard move shows.
+    PointMessage(String),
     /// Opens a message's context menu in the open chat, from the keyboard.
     OpenMessageMenu(String),
     /// The menu asked for by `OpenMessageMenu` is open: stop asking, so it
@@ -3363,6 +3544,9 @@ pub enum Action {
     SetKeepChatsArchived(bool),
     /// Saves the proxy setting and reconnects. Empty follows the environment.
     SetProxy(String),
+    /// Picks the microphone, speaker or camera every recording, sound and call uses; `None` is
+    /// the system default (the first camera, for video).
+    SetPreferredDevice(crate::calls::DeviceKind, Option<String>),
     /// Plays a notification sound once, as a preview.
     PreviewSound(crate::settings::NotificationSound),
     ZoomBy(f32),
@@ -3433,7 +3617,7 @@ pub enum Action {
     ApplyPictureEdit,
     /// Closes the cropper, leaving the staged picture as it was.
     CancelPictureEdit,
-    /// Removes all pending attachments.
+    /// Removes all pending attachments and keeps the composer draft.
     ClearPending,
 }
 
@@ -3534,6 +3718,13 @@ mod tests {
             "case does not matter"
         );
         assert_eq!(text.text_matching("nowhere"), None);
+        assert_eq!(
+            super::Content::text("Oi\nVocê vem?")
+                .text_matching("voce")
+                .as_deref(),
+            Some("Você vem?"),
+            "accents do not matter either"
+        );
         assert_eq!(
             text.text_matching("  "),
             None,
@@ -3951,6 +4142,22 @@ mod tests {
         let mut new = content(None, [None, None]);
         new.keep_local_paths(&old);
         assert_eq!(new, old);
+
+        let sticker = |path: Option<&str>, sound: Option<&str>| Content::Sticker {
+            media: image(path),
+            animated: false,
+            audio: Some(Motion {
+                path: sound.map(PathBuf::from),
+                state: MediaState::Idle,
+            }),
+        };
+        let old = sticker(Some("/sticker.webp"), Some("/sound.ogg"));
+        let mut new = sticker(None, None);
+        new.keep_local_paths(&old);
+        assert_eq!(new, old);
+        let mut cached = sticker(Some("/sticker.webp"), None);
+        cached.forget_files_in(std::path::Path::new("/"));
+        assert_eq!(cached, sticker(None, None));
     }
 
     #[test]
@@ -3975,6 +4182,56 @@ mod tests {
         assert_eq!(draft.validated().unwrap().selectable(), 12);
         draft.question = "🍕".repeat(256);
         assert!(draft.validated().is_err());
+    }
+
+    /// Each reason a draft is refused is said in the interface's language as
+    /// its own message, and is named again from the text the worker sends
+    /// back. The expectations are the language's own lookups, so they hold
+    /// once a catalog translates the reasons.
+    #[test]
+    fn poll_refusals_are_said_in_the_interface_language() {
+        use crate::i18n::Locale;
+        let draft = |question: &str, options: &[&str]| PollDraft {
+            question: question.into(),
+            options: options.iter().map(|option| option.to_string()).collect(),
+            multiple: false,
+        };
+        for (draft, refusal, written) in [
+            (
+                draft("", &["Here", "There"]),
+                PollRefusal::Question,
+                "Enter a question of up to 255 characters.",
+            ),
+            (
+                draft("Where?", &["Here"]),
+                PollRefusal::Answers,
+                "Add 2–12 answers, each with 1–100 characters.",
+            ),
+            (
+                draft("Where?", &["", "There"]),
+                PollRefusal::Answers,
+                "Add 2–12 answers, each with 1–100 characters.",
+            ),
+            (
+                draft("Where?", &["Here", "Here"]),
+                PollRefusal::SameAnswers,
+                "Each answer must be different.",
+            ),
+        ] {
+            assert_eq!(draft.validated().unwrap_err(), refusal);
+            // The worker sends the English text back.
+            assert_eq!(refusal.to_string(), written);
+            let said = crate::i18n::gettext(Locale::Spanish, written);
+            assert_eq!(refusal.said(Locale::Spanish), said, "{refusal:?}");
+            assert_eq!(
+                PollRefusal::of_text(Locale::Spanish, written).as_deref(),
+                Some(said.as_ref())
+            );
+        }
+        assert_eq!(
+            PollRefusal::of_text(Locale::Spanish, "WhatsApp's words"),
+            None
+        );
     }
 
     /// Builds synthetic attachment metadata for media-state and album regression tests.
@@ -4137,6 +4394,104 @@ mod tests {
         let text = Content::text("Location: home");
         assert_eq!(text.summary_in(Locale::Spanish), "Location: home");
         assert_eq!(text.full_summary_in(Locale::Spanish), "Location: home");
+    }
+
+    /// Each kind the worker files for a message this device could not open is
+    /// asked for as its own message, so a catalog can say it, and a summary
+    /// says the kind with its label. A word a later build files is shown as
+    /// it is.
+    #[test]
+    fn unsupported_kinds_are_asked_for_in_the_interface_language() {
+        use crate::i18n::Locale;
+        for what in [
+            "group invite",
+            "event",
+            "product",
+            "payment",
+            "call",
+            "message",
+        ] {
+            assert_eq!(
+                unsupported_kind(Locale::Spanish, what),
+                crate::i18n::pgettext(Locale::Spanish, "unsupported message", what),
+                "{what}"
+            );
+        }
+        for sentence in [
+            "Waiting for this message. Open WhatsApp on your phone",
+            "edited message",
+        ] {
+            assert_eq!(
+                unsupported_kind(Locale::Spanish, sentence),
+                crate::i18n::gettext(Locale::Spanish, sentence),
+                "{sentence}"
+            );
+        }
+        let later = "a later build's word";
+        assert_eq!(unsupported_kind(Locale::Spanish, later), later);
+        let placeholder = Content::Unsupported {
+            what: "group invite".into(),
+        };
+        let said = format!(
+            "{} ({})",
+            crate::i18n::gettext(Locale::Spanish, "Unsupported message"),
+            unsupported_kind(Locale::Spanish, "group invite")
+        );
+        assert_eq!(placeholder.summary_in(Locale::Spanish), said);
+    }
+
+    /// A stored preview or quote of an unsupported message says the kind in
+    /// the interface's language too, as the message does; a kind of a later
+    /// build and a text that only reads like the label stay as they are.
+    #[test]
+    fn a_stored_unsupported_summary_says_its_kind_in_the_interface_language() {
+        use crate::i18n::Locale;
+        let label = crate::i18n::gettext(Locale::Spanish, "Unsupported message");
+        assert_eq!(
+            localized_summary(Locale::Spanish, "Unsupported message (group invite)"),
+            format!(
+                "{label} ({})",
+                unsupported_kind(Locale::Spanish, "group invite")
+            )
+        );
+        assert_eq!(
+            localized_summary(
+                Locale::Spanish,
+                "Unsupported message (Waiting for this message. Open WhatsApp on your phone)"
+            ),
+            format!(
+                "{label} ({})",
+                unsupported_kind(
+                    Locale::Spanish,
+                    "Waiting for this message. Open WhatsApp on your phone"
+                )
+            )
+        );
+        assert_eq!(
+            localized_summary(
+                Locale::Spanish,
+                "Unsupported message (a later build's word)"
+            ),
+            format!("{label} (a later build's word)")
+        );
+        assert_eq!(
+            localized_summary(Locale::Spanish, "Unsupported message"),
+            label
+        );
+        // A text message that reads like the label is the sender's words.
+        let words = LastMessage {
+            from_me: false,
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: None,
+            summary: "Unsupported message: please call".into(),
+            full: "Unsupported message: please call".into(),
+            labelled: false,
+            status: Delivery::Sent,
+        };
+        assert_eq!(
+            words.full_in(Locale::Spanish),
+            "Unsupported message: please call"
+        );
     }
 
     #[test]
@@ -4359,6 +4714,7 @@ mod tests {
                 Content::Sticker {
                     media: media(),
                     animated: false,
+                    audio: None,
                 },
             ),
             row(

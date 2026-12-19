@@ -362,6 +362,29 @@ impl Worker {
             Err(error) => log::warn!("[CALL] the call log could not be read: {error}"),
         }
     }
+
+    /// Hands Settings the microphones, speakers and cameras it can offer, and keeps them:
+    /// they are how a device that goes away is named by the description the user saw.
+    pub(super) async fn emit_call_devices(&mut self) -> calls::DeviceList {
+        let devices = discover_devices().await;
+        self.publish_call_devices(devices.clone());
+        devices
+    }
+
+    /// Stores and publishes a device list, so the pickers share one snapshot of the machine.
+    pub(super) fn publish_call_devices(&mut self, devices: calls::DeviceList) {
+        self.call_devices = devices.clone();
+        self.emit(Event::CallDevices(Box::new(devices)));
+    }
+}
+
+/// Device discovery off the worker thread: enumerating opens every audio device to name it, so it
+/// runs on a blocking thread rather than on the async loop, where a slow device would hold up
+/// message handling.
+async fn discover_devices() -> calls::DeviceList {
+    tokio::task::spawn_blocking(calls::devices)
+        .await
+        .unwrap_or_default()
 }
 
 
