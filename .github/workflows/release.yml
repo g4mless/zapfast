@@ -1,7 +1,5 @@
 name: Release
 
-# This fork releases ZapFast for Windows only: a portable zip and an MSI for
-# x64 and arm64.
 on:
   push:
     tags: ["v*"]
@@ -53,136 +51,197 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux releases build in Debian 12 for its older glibc, so the
+          # binaries run on Debian 12 and Ubuntu 22.04 era systems. The
+          # container runs the steps below; the runner is still the host.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            container: debian:12
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            container: debian:12
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          # Cross-compiled: the Intel macOS runner image is retired.
+          - os: macos-latest
+            target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           # Cross-compiled from x64: the MSVC arm64 linker ships with the
           # runner's Visual Studio.
           - os: windows-latest
             target: aarch64-pc-windows-msvc
+    container: ${{ matrix.container }}
     steps:
-      - uses: actions/checkout@v7
-      - name: Check release version
-        shell: bash
+      # Debian 12 ships without git or curl, which checkout and the
+      # toolchain install need.
+      - name: Container prerequisites
+        if: matrix.container
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          test "$GITHUB_REF_NAME" = "v$version"
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      # The repository pins its toolchain; add the cross-target's standard
-      # library to the toolchain the pin actually resolves to.
-      - run: rustup target add ${{ matrix.target }}
-      # No compiler cache: published binaries never build from outputs
-      # restored from an Actions cache.
-      - run: cargo build --locked --release --target ${{ matrix.target }}
-
-      # native-packages signs the Windows code (native-packages.yaml,
-      # windows.signing) through the Azure CLI sign-in below, once the
-      # windows-signing environment names a certificate profile.
-      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1.335.0
+      # Native packages sign with native-packages 0.11.0 (PACKAGING.md). WiX
+      # builds the Windows MSI.
+      - uses: ruby/setup-ruby@v1
+        if: runner.os == 'Windows'
         with:
           ruby-version: '4.0'
-      - name: Install native-packages
-        run: gem install native-packages --version 0.11.0 --no-document
-      - name: Sign in to Azure for code signing
-        if: vars.AZURE_SIGNING_PROFILE != ''
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      # Signed before anything packs them, so the zip and the MSI both carry
-      # signed binaries.
-      - name: Sign the binaries
-        if: vars.AZURE_SIGNING_PROFILE != ''
-        shell: pwsh
-        run: native-packages sign-windows target\${{ matrix.target }}\release\zapfast.exe
-
-      - name: Package
-        shell: bash
-        run: |
-          name="zapfast-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/zapfast.exe" "dist/$name/"
-          cp README.md LICENSE THIRD-PARTY-NOTICES.md packaging/zapfast-portable.txt "dist/$name/"
-          cd dist
-          7z a "$name.zip" "$name"
-
-      # The Windows installer: a per-user Windows Installer package, which also
-      # takes over a copy the Inno Setup program of 0.20.1 and earlier
-      # installed (PACKAGING.md, "Windows installer"). native-packages signs
-      # it before recording its checksum.
-      - name: Windows Installer package
+      - name: WiX
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 5.0.2
           wix extension add --global WixToolset.Util.wixext/5.0.2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:Path += ";$env:USERPROFILE\.dotnet\tools"
-          $target = "${{ matrix.target }}"
-          $payload = "dist\windows-input-$target"
-          New-Item -ItemType Directory -Force $payload | Out-Null
-          Copy-Item "target\$target\release\zapfast.exe", README.md, LICENSE, THIRD-PARTY-NOTICES.md, `
-            packaging\windows\zapfast-installer.txt $payload
-          $packageTarget = if ($target.StartsWith("aarch64")) { "windows-arm64" } else { "windows-amd64" }
-          $version = $env:GITHUB_REF_NAME.TrimStart("v")
-          native-packages build --version $version --target $packageTarget `
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev \
+            libpipewire-0.3-dev clang libclang-dev cmake perl
+      - name: Version from tag
+        shell: bash
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      # Cargo.toml carries the development version; the tag is the release.
+      # Stamping it in before the build makes --version, the settings About
+      # line and the update check report the tag's version. The lock file
+      # follows with --offline: only the workspace member's version changes.
+      - name: Stamp the version into Cargo.toml
+        shell: bash
+        run: |
+          python3 - "$VERSION" <<'EOF'
+          import re, sys
+          version = sys.argv[1]
+          manifest = open('Cargo.toml').read()
+          manifest, count = re.subn(r'(?m)^(version = ")[^"]+(")', rf'\g<1>{version}\2', manifest, count=1)
+          assert count == 1, 'no version in Cargo.toml'
+          open('Cargo.toml', 'w').write(manifest)
+          EOF
+          cargo update --workspace --offline
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name="zapfast-v$VERSION-${{ matrix.target }}"
+          stage="dist/$name"
+          mkdir -p "$stage"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/zapfast.exe" "$stage/"
+          else
+            cp "target/${{ matrix.target }}/release/zapfast" "$stage/"
+          fi
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md "$stage/"
+          # The native package input: the program and its files in the
+          # directory native-packages.yaml names for this target.
+          input="dist/${{ runner.os == 'Linux' && 'linux' || runner.os == 'macOS' && 'macos' || 'windows' }}-input-${{ matrix.target }}"
+          mkdir -p "$input"
+          cp -R "$stage"/. "$input/"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp packaging/windows/zapfast-installer.txt "$input/"
+            (cd dist && 7z a "$name.zip" "$name" >/dev/null)
+          else
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+          rm -rf "$stage"
+          ls -l dist
+      - name: Windows MSI
+        if: runner.os == 'Windows' && matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          gem install native-packages --version 0.11.0 --no-document
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          native-packages build --version $env:VERSION --target windows-amd64 `
             --defer-recipes --output "$env:RUNNER_TEMP\windows-packages"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item "$env:RUNNER_TEMP\windows-packages\packages\$packageTarget\msi\*.msi" dist\
-          Remove-Item -Recurse $payload
-      - name: Attest release packages
-        uses: crmne/native-packages/.github/actions/attest@25a4214d2f203357c84b069f39de7c17c0be6253 # v0.11.0
+          Copy-Item "$env:RUNNER_TEMP\windows-packages\packages\windows-amd64\msi\zapfast-v$env:VERSION-x86_64-pc-windows-msvc.msi" dist\
+      - name: Attest build provenance
+        uses: actions/attest@v4
         with:
-          subject-path: |
-            dist/*.zip
-            dist/*.msi
+          subject-path: dist/zapfast-*
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
-          path: |
-            dist/*.zip
-            dist/*.msi
-          if-no-files-found: error
+          name: zapfast-${{ matrix.target }}
+          path: dist/zapfast-*
+      # The Linux and macOS package inputs, for the packaging job and the
+      # disk image. Windows packages from its own build above.
+      - uses: actions/upload-artifact@v7
+        if: runner.os != 'Windows'
+        with:
+          name: package-input-${{ matrix.target }}
+          path: dist/*-input-${{ matrix.target }}
 
-  publish:
-    name: GitHub release
-    needs: [build]
+  # The DEB, RPM, AUR and Homebrew packages and, while the variable
+  # PUBLISH_HOSTED is true, the signed apt, dnf and pacman repositories at
+  # pkgs.plenty.is, built by native-packages from the Linux inputs above
+  # (packaging.yml). A stable release attaches the packages and publishes
+  # the recipes and repositories; a prerelease tag attaches the packages
+  # and publishes nothing.
+  packaging:
+    needs: [build, release]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/packaging.yml
+    with:
+      version: ${{ github.ref_name }}
+      publish: ${{ !contains(github.ref_name, '-') }}
+    secrets: inherit
+
+  release:
+    name: publish release
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
-          persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
+          pattern: zapfast-*
           path: dist
           merge-multiple: true
-      # No signed update manifest: updates are off in this fork
-      # (src/updates.rs, ENABLED), and the key that signs upstream's is not
-      # ours. Restore the sign-release step with this fork's own key before
-      # turning updates on.
-      # Publish the reviewed notes committed before the tag, never a
-      # generated summary. A stable tag without them stops here; a
-      # prerelease without them gets a short placeholder.
-      - name: Release notes
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-input-*-apple-darwin
+          path: dist
+      # One universal disk image from the two macOS builds; it is not
+      # signed or notarized, so first launch needs right-click, Open
+      # (PACKAGING.md, "macOS disk image").
+      - name: macOS disk image
         run: |
-          notes="packaging/release-notes/${GITHUB_REF_NAME}.md"
-          if [ -f "$notes" ]; then
-            cp "$notes" release-notes.md
-          elif [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            echo "Prerelease build of ZapFast ${GITHUB_REF_NAME}." > release-notes.md
-          else
-            echo "::error::Write $notes and push it before tagging a stable release."
+          version="${GITHUB_REF_NAME#v}"
+          packaging/macos/make-dmg.sh "$version" "dist/zapfast-v$version-macos-universal.dmg"
+          rm -rf dist/package-input-*
+          ls -l dist
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum zapfast-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v version="$version" '
+            $0 ~ "^## \[" version "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "No CHANGELOG.md section for $version" >&2
             exit 1
           fi
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
-        with:
-          files: dist/*
-          name: ZapFast ${{ github.ref_name }}
-          body_path: release-notes.md
-          generate_release_notes: false
-          draft: ${{ contains(github.ref_name, '-') }}
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ !contains(github.ref_name, '-') }}
+          cat notes.md
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease";; esac
+          gh release create "$GITHUB_REF_NAME" dist/zapfast-* dist/SHA256SUMS \
+            --title "ZapFast $GITHUB_REF_NAME" --notes-file notes.md $prerelease
